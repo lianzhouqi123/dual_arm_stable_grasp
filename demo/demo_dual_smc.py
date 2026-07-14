@@ -1,0 +1,2400 @@
+import argparse
+from pathlib import Path
+import sys
+
+import numpy as np
+
+
+# =========================
+# Demo args / default config
+# =========================
+DEFAULT_SHOW = True  # 是否打开MuJoCo可视化窗口
+DEFAULT_CONTROL_DT = 0.002  # 控制周期，单位秒
+DEFAULT_PHYSICS_TIMESTEP = 0.002  # 物理仿真的内部步长，None表示使用XML默认值
+DEFAULT_RENDER_PERIOD = 0.02  # 可视化同步周期，单位秒；大于控制周期可减少高频渲染
+DEFAULT_XML_PATH = Path(__file__).resolve().parents[1] / "developsuit/assets/robots/mobile_robot.xml"  # 双机器人XML路径
+DEFAULT_XML_PATH = Path(__file__).resolve().parents[1] / "developsuit/assets/robots/lunar_terrain/mobile_robot_lunar_terrain.xml"  # 双机器人XML路径
+DEFAULT_TERRAIN_COLLISION_MODE = "flat"  # flat: 月面仅渲染并在隐藏平面接触；lunar: 高度场参与碰撞
+DEFAULT_SEED = None  # reset时使用的随机种子，None表示不固定随机性
+DEFAULT_PRINT_INTERVAL = 500  # 每隔多少个控制步打印一次状态
+DEFAULT_VERBOSE_STEPS = 20  # 每个阶段开始时连续输出日志的控制步数
+DEFAULT_USE_OBSERVER_ESTIMATES_FOR_CONTROL = True  # 是否用观测器估计的x_i,d/dx_i,d/ddx_i,d重构末端目标；False表示使用demo生成的真实期望轨迹
+DEFAULT_USE_ESTIMATED_OBJECT_PARAMETERS_FOR_LOAD_DISTRIBUTION = True  # 是否用准静态估计的m和r_c计算QP载荷分配W_g，继而影响F_E和F_I；False表示使用MuJoCo真实值
+DEFAULT_SMC_REFERENCE_MODE = "xc"  # SMC末端参考来源：xd表示直接跟踪末端期望，xc表示xd先经过内力阻抗层生成xc
+
+# 基座扰动超参数：扰动是安装座qpos位置扰动，不是外力/力矩扰动
+DEFAULT_DISTURBANCE_MODE = "sine"  # 第八阶段安装座扰动模式，可选 none/sine/white_noise
+DEFAULT_MOUNT_POSITION_LIMITS = [0.03, 0.03, 0.03, 0.15, 0.15, 0.15]  # 安装座位置扰动裁剪范围，前三维单位m，后三维单位rad
+DEFAULT_SINE_DISTURBANCE_AMPLITUDE = [0.001, 0.001, 0.001, 0.01, 0.01, 0.01]  # 定频位置扰动幅值，前三维单位m，后三维单位rad
+DEFAULT_SINE_DISTURBANCE_FREQUENCY = 2.0  # 定频震动频率，单位Hz
+DEFAULT_SINE_DISTURBANCE_PHASE = 0.0  # 定频震动初始相位，单位rad
+DEFAULT_WHITE_NOISE_DISTURBANCE_MEAN = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # 白噪音位置扰动均值，前三维单位m，后三维单位rad
+DEFAULT_WHITE_NOISE_DISTURBANCE_STD = [0.0005, 0.0005, 0.0005, 0.005, 0.005, 0.005]  # 白噪音位置扰动标准差，前三维单位m，后三维单位rad
+
+# Step 1: 保持初始双臂关节目标
+DEFAULT_STEP1_CONTROLLER = "joint"  # 第一阶段使用底层PD关节位置保持，不启用SMC
+DEFAULT_HOLD_STEPS = 200  # 第一阶段保持初始关节目标的控制步数
+
+# Step 2: 通过IK和关节限速轨迹对齐两个物体抓取点
+DEFAULT_STEP2_CONTROLLER = "ik_joint"  # 第二阶段用IK生成关节目标，再按关节限速轨迹执行
+DEFAULT_GRASP_SITE_1 = "grasp_on_object_1"  # 机器人1末端要对齐的物体抓持点site名
+DEFAULT_GRASP_SITE_2 = "grasp_on_object_2"  # 机器人2末端要对齐的物体抓持点site名
+DEFAULT_ALIGN_STEPS = 1500  # 第二阶段双末端对齐物体抓取点的控制步数
+DEFAULT_MAX_ARM_JOINT_SPEED = 0.2  # IK靠近阶段机械臂关节角速度上限，单位rad/s
+DEFAULT_IK_REPLAN_INTERVAL = 50  # 第二阶段每隔多少个控制步重新计算一次IK目标
+
+# Step 3: 保持机械臂关节目标不动并闭合双夹爪
+DEFAULT_STEP3_CONTROLLER = "joint"  # 第三阶段机械臂关节保持，夹爪用关节位置闭合
+DEFAULT_CLOSE_STEPS = 1000  # 第三阶段保持机械臂不动并闭合夹爪的控制步数
+DEFAULT_GRIPPER_CLOSE_QPOS = -0.91  # 夹爪抓紧时的主动关节角目标，XML关节范围为[-0.91,0]
+
+# Step 4: 启用weld后切换到SMC保持抓取状态
+DEFAULT_STEP4_CONTROLLER = "smc"  # 第四阶段启用weld后，用SMC末端力矩控制保持当前末端位姿
+DEFAULT_WELD_HOLD_STEPS = 1000  # 第四阶段启用weld后用SMC保持抓取状态的控制步数
+DEFAULT_ENABLE_GRASP_WELD = True  # 第四阶段开始前是否启用末端与物体抓持点的刚性weld
+
+# Step 5: 双臂末端一起沿世界z轴抬升物体
+DEFAULT_STEP5_CONTROLLER = "smc"  # 第五阶段用SMC末端力矩控制跟踪双末端上抬轨迹
+DEFAULT_LIFT_STEPS = 3000  # 第五阶段双臂抬升物体的控制步数
+DEFAULT_LIFT_HEIGHT = 0.1  # 第五阶段目标末端沿世界z轴上移高度，单位m
+
+# Step 6: 抬升后继续保持当前末端目标
+DEFAULT_STEP6_CONTROLLER = "smc"  # 第六阶段用SMC末端力矩控制保持抬升后的末端位姿
+DEFAULT_FINAL_HOLD_STEPS = 1000  # 第六阶段抬升后保持的控制步数
+
+# Step 7: 以物体目标为中心，在世界YOZ平面跟踪圆轨迹
+DEFAULT_STEP7_CONTROLLER = "smc"  # 第七阶段用SMC控制双末端跟随物体圆轨迹对应的抓取点轨迹
+DEFAULT_STEP7_STEPS = 3  # 第七阶段圆轨迹跟踪的控制步数
+DEFAULT_STEP7_CIRCLE_RADIUS = 0.03  # 第七阶段物体目标圆轨迹半径，单位m
+DEFAULT_STEP7_CIRCLE_PERIOD = 5.0  # 第七阶段物体目标圆轨迹周期，单位s
+
+# Step 8: 保持当前末端目标，同时对机械臂安装座施加位置扰动
+DEFAULT_STEP8_CONTROLLER = "smc"  # 第八阶段用SMC保持末端目标，并给安装座加位置扰动
+DEFAULT_DISTURBANCE_STEPS = 3000  # 第八阶段安装座位置扰动的控制步数
+
+# Step 9: 扰动结束后继续保持物体目标位置
+DEFAULT_STEP9_CONTROLLER = "smc"  # 第九阶段用SMC继续保持step8使用的固定物体目标位置
+DEFAULT_POST_DISTURBANCE_HOLD_STEPS = 2000  # 第九阶段扰动结束后的保持控制步数
+# SMC 参数：tau=J^T(Kx e + Dx e_dot + Ks sat(s/eps)) + qfrc_bias
+DEFAULT_SMC_TASK_KP_TRANSLATION = 200.0  # SMC平动任务空间比例刚度，单位N/m
+DEFAULT_SMC_TASK_KP_ROTATION = 1.0  # SMC转动任务空间比例刚度，单位N*m/rad
+DEFAULT_SMC_TASK_KP = [DEFAULT_SMC_TASK_KP_TRANSLATION] * 3 + [DEFAULT_SMC_TASK_KP_ROTATION] * 3
+DEFAULT_SMC_DAMPING_RATIO = [3.0, 3.0, 3.0, 2.5, 2.5, 2.5]  # 由Kx生成Dx的阻尼比
+DEFAULT_SMC_LAMBDA_TRANSLATION = 5.0  # SMC平动滑模面Lambda
+DEFAULT_SMC_LAMBDA_ROTATION = 0.3  # SMC转动滑模面Lambda
+DEFAULT_SMC_LAMBDA = [DEFAULT_SMC_LAMBDA_TRANSLATION] * 3 + [DEFAULT_SMC_LAMBDA_ROTATION] * 3
+DEFAULT_SMC_GAIN_TRANSLATION = 40.0  # SMC平动滑模项Ks
+DEFAULT_SMC_GAIN_ROTATION = 5.0  # SMC转动滑模项Ks
+DEFAULT_SMC_GAIN = [DEFAULT_SMC_GAIN_TRANSLATION] * 3 + [DEFAULT_SMC_GAIN_ROTATION] * 3
+DEFAULT_SMC_BOUNDARY_LAYER_TRANSLATION = 0.3  # SMC平动sat(s/eps)边界层
+DEFAULT_SMC_BOUNDARY_LAYER_ROTATION = 0.5  # SMC转动sat(s/eps)边界层
+DEFAULT_SMC_BOUNDARY_LAYER = [DEFAULT_SMC_BOUNDARY_LAYER_TRANSLATION] * 3 + [DEFAULT_SMC_BOUNDARY_LAYER_ROTATION] * 3
+DEFAULT_SMC_WRENCH_LIMIT = np.inf  # 任务空间命令wrench限幅
+DEFAULT_SMC_TORQUE_LIMIT = np.inf  # 逐关节输出力矩限幅
+DEFAULT_SMC_USE_BIAS_COMPENSATION = True  # 是否加入MuJoCo qfrc_bias补偿
+
+# 内力阻抗层参数：当DEFAULT_SMC_REFERENCE_MODE="xc"时，SMC跟踪由该层生成的x_c
+DEFAULT_INTERNAL_FORCE_IMPEDANCE_MASS = [10.0, 10.0, 10.0, 40.0, 40.0, 40.0]  # 内力阻抗虚拟质量，前三维平动，后三维转动
+DEFAULT_INTERNAL_FORCE_IMPEDANCE_STIFFNESS = [800.0, 800.0, 800.0, 400.0, 400.0, 400.0]  # 内力阻抗虚拟刚度
+DEFAULT_INTERNAL_FORCE_IMPEDANCE_DAMPING = None  # 内力阻抗虚拟阻尼，None表示由env按2*sqrt(M*K)生成临界阻尼
+DEFAULT_DESIRED_INTERNAL_WRENCH = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # 期望内力wrench，[Fx,Fy,Fz,Mx,My,Mz]
+DEFAULT_INTERNAL_WRENCH_LPF_CUTOFF_HZ = 10.0  # 内力进入阻抗层前的一阶低通截止频率；<=0表示关闭滤波
+DEFAULT_LOAD_DISTRIBUTION_ALPHA_F = 1.0  # QP载荷分配力项权重系数，H_f=alpha_f/safe_f^2
+DEFAULT_LOAD_DISTRIBUTION_ALPHA_TAU = 1.0  # QP载荷分配力矩项权重系数，H_tau=alpha_tau/safe_tau^2
+DEFAULT_F_EE_SAFE_LIMITS = [200.0, 200.0, 200.0, 50.0, 50.0, 50.0]  # 每个末端QP安全wrench上限，[N,N,N,Nm,Nm,Nm]
+DEFAULT_INTERNAL_FORCE_ACCELERATION_LIMIT = [5.0, 5.0, 5.0, 20.0, 20.0, 20.0]  # x_c加速度限幅，前三维m/s^2，后三维rad/s^2；None表示不限制
+DEFAULT_INTERNAL_FORCE_VELOCITY_LIMIT = None  # x_c速度限幅，None表示不限制
+DEFAULT_INTERNAL_FORCE_COUPLING_GAIN = [1.0]  # 论文s_i交叉耦合积分项增益，可写成标量或双机器人2维
+
+# 论文x_i,r观测器参数：只维护并记录，不参与当前SMC控制
+DEFAULT_XIR_OBSERVER_ENABLED = True  # 是否启用x_i,r估计；关闭时所有机器人直接复制真实xr
+DEFAULT_XIR_OBSERVER_GAIN_MODE = "constant"  # x_i,r观测器增益模式：constant使用下方常数k1；adaptive按论文维护k3再生成k1
+DEFAULT_XIR_OBSERVER_K_SIGN = [0.2] * 3 + [0.2] * 3 # 有限时间sign项增益，前三维m/s，后三维rad/s
+DEFAULT_XIR_OBSERVER_K_LINEAR = [0.03] * 3 + [0.01] * 3  # 线性同步项增益
+DEFAULT_XIR_OBSERVER_K3_INITIAL = [0., 0.]  # adaptive模式k3_ir初值；公式k1_ir=||x_dot_ie||+||S(omega_ie)R_ie||*k3_ir
+DEFAULT_XIR_OBSERVER_K3_ADAPTATION_GAIN = [0.1] * 6  # adaptive模式k3_dot=Proj(delta_x_ir^T*Gamma_ir*delta_x_ir)中的Gamma_ir对角项
+DEFAULT_XIR_OBSERVER_K3_MIN = 1e-6  # adaptive模式k3投影下界
+DEFAULT_XIR_OBSERVER_K3_MAX = 10.0  # adaptive模式k3投影上界
+DEFAULT_XIR_OBSERVER_INITIAL_ERROR = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.08, -0.04, 0.04, 0.0, 0.0, 0.25]  # robot1已知真值，robot2初始估计误差
+
+# 论文x_i,d三阶观测器参数：e_x=x_neighbor_hat-x_hat, e_v=v_neighbor_hat-v_hat, e_a=a_neighbor_hat-a_hat
+# 公式：dot(x_hat)=v_hat+KX*sig^alpha(e_x)；dot(v_hat)=a_hat+KV*sig^beta(e_v)；dot(a_hat)=KA*(sign(e_a)+sig^gamma(e_a))
+# 其中sig^a(e)=sign(e)*|e|^a；因为代码误差定义为neighbor-self，上式等价于论文的负号形式。
+DEFAULT_XD_OBSERVER_ENABLED = True  # 是否启用x_i,d三阶估计；关闭时所有机器人直接复制真实期望轨迹
+DEFAULT_XD_OBSERVER_GAIN_MODE = "constant"  # x_i,d观测器增益模式：constant使用下方常数KX/KV/KA；adaptive按论文投影律维护KX/KV/KA
+DEFAULT_XD_OBSERVER_KX_GAIN = [10.0] * 6  # dot(x_hat)中的KX*sig^alpha(e_x)增益
+DEFAULT_XD_OBSERVER_KV_GAIN = [10.0] * 6  # dot(v_hat)中的KV*sig^beta(e_v)增益
+DEFAULT_XD_OBSERVER_KA_GAIN = [10.0] * 6  # dot(a_hat)中的KA*(sign(e_a)+sig^gamma(e_a))增益
+DEFAULT_XD_OBSERVER_KX_ADAPTATION_GAIN = [1.0] * 6  # adaptive模式KX_dot=Proj(e_x^T*Gamma1*e_x)中的Gamma1对角项
+DEFAULT_XD_OBSERVER_KV_ADAPTATION_GAIN = [1.0] * 6  # adaptive模式KV_dot=Proj(e_v^T*Gamma2*e_v)中的Gamma2对角项
+DEFAULT_XD_OBSERVER_KA_ADAPTATION_GAIN = [1.0] * 6  # adaptive模式KA_dot=Proj(e_a^T*Gamma3*e_a)中的Gamma3对角项
+DEFAULT_XD_OBSERVER_GAIN_MIN = 1e-6  # adaptive模式KX/KV/KA投影下界
+DEFAULT_XD_OBSERVER_GAIN_MAX = 50.0  # adaptive模式KX/KV/KA投影上界
+DEFAULT_XD_OBSERVER_ALPHA = [0.8, 0.8, 0.8, 0.8, 0.8, 0.8]  # x_d估计器sig^alpha指数，论文要求0<alpha<1
+DEFAULT_XD_OBSERVER_BETA = [0.8, 0.8, 0.8, 0.8, 0.8, 0.8]  # dx_d估计器sig^beta指数，论文要求0<beta<1
+DEFAULT_XD_OBSERVER_GAMMA = [0.8, 0.8, 0.8, 0.8, 0.8, 0.8]  # ddx_d估计器sig^gamma指数，论文要求0<gamma<1
+DEFAULT_XD_OBSERVER_INITIAL_POSE_ERROR = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.08, -0.04, 0.04, 0.0, 0.0, 0.25]  # robot2初始x_d估计误差
+DEFAULT_XD_OBSERVER_INITIAL_TWIST_ERROR = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.02, -0.01, 0.01, 0.0, 0.0, 0.05]  # robot2初始dx_d估计误差
+DEFAULT_XD_OBSERVER_INITIAL_ACC_ERROR = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # robot2初始ddx_d估计误差
+
+# 准静态物体参数估计：只维护估计值，不参与当前控制
+DEFAULT_QS_OBJECT_PARAMETER_ESTIMATION_ENABLED = True  # 是否启用m和r_c准静态估计
+DEFAULT_QS_WRENCH_LPF_ALPHA = 0.02  # 合wrench低通滤波系数，越小越平滑
+DEFAULT_QS_VEL_THRESH = 0.01  # 准静态判断：物体参考点线速度范数阈值，m/s
+DEFAULT_QS_ACC_THRESH = 0.1  # 准静态判断：物体参考点线加速度范数阈值，m/s^2
+DEFAULT_QS_OMEGA_THRESH = 0.02  # 准静态判断：物体角速度范数阈值，rad/s
+DEFAULT_QS_WRENCH_RATE_THRESH = 2.0  # 准静态判断：低通wrench单步变化范数阈值
+DEFAULT_QS_ESTIMATION_WINDOW_SIZE = 100  # 准静态样本窗口长度，达到后用median更新估计
+DEFAULT_QS_CLEAR_WINDOW_ON_NONSTATIC = True  # 若遇到非准静态过程，是否清空样本窗口并要求重新连续积累准静态样本
+DEFAULT_MASS_MIN = 0.01  # 质量估计下限，kg
+DEFAULT_MASS_MAX = 100.0  # 质量估计上限，kg
+DEFAULT_DEFAULT_COM_Z_FROM_REF = 0.0  # 纯重力下不可观的r_c z分量默认值，m
+DEFAULT_COM_MIN = [-1.0, -1.0, -1.0]  # r_c估计物理下限，世界系m
+DEFAULT_COM_MAX = [1.0, 1.0, 1.0]  # r_c估计物理上限，世界系m
+DEFAULT_OBJECT_MASS_EST_INITIAL = None  # 质量估计初值，None表示用MuJoCo真实质量初始化
+DEFAULT_OBJECT_COM_FROM_REF_WORLD_EST_INITIAL = None  # r_c估计初值，None表示用MuJoCo真实质心偏置初始化
+
+# 绘图/日志输出
+DEFAULT_FIG_OUTPUT_DIR = "fig/dual_smc"  # 默认图片输出文件夹
+DEFAULT_WRENCH_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "eef_wrench.png")  # 双臂末端世界系wrench曲线保存路径
+DEFAULT_INTERNAL_WRENCH_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "internal_wrench.png")  # 载荷分配残差内力F_I_ee_local曲线保存路径
+DEFAULT_LOAD_DISTRIBUTION_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "load_distribution_fee.png")  # QP分配的末端期望wrench F_E_ee_world曲线保存路径
+DEFAULT_QS_OBJECT_PARAMETER_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "qs_object_parameter_estimation.png")  # 准静态估计m和r_c曲线保存路径
+DEFAULT_XIR_ESTIMATION_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "xir_estimation_error.png")  # 每个机器人x_i,r估计误差曲线保存路径
+DEFAULT_XD_ESTIMATION_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "xd_estimation_error.png")  # 每个机器人x_i,d三阶估计误差曲线保存路径
+DEFAULT_MOUNT_DISTURBANCE_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "mount_disturbance.png")  # 第八阶段安装座位置扰动曲线保存路径
+DEFAULT_OBJECT_TRACKING_PLOT_PATH = str(Path(DEFAULT_FIG_OUTPUT_DIR) / "object_tracking.png")  # 物体当前位置、期望位置和误差曲线保存路径
+DEFAULT_SHOW_WRENCH_PLOT = False  # 仿真结束后是否弹出matplotlib图窗
+
+# 环境底层PD/执行器参数
+DEFAULT_KP = None  # 20维底盘/机械臂/夹爪PD控制比例增益，None表示使用环境默认值
+DEFAULT_DAMPING_RATIO = None  # 20维底盘/机械臂/夹爪阻尼比，None表示使用环境默认值
+DEFAULT_GRIPPER_KP = None  # 夹爪主动关节单独kp，None表示使用环境默认硬夹爪增益
+DEFAULT_GRIPPER_DAMPING_RATIO = None  # 夹爪主动关节单独阻尼比，None表示使用环境默认硬夹爪阻尼比
+DEFAULT_KI = None  # 20维底盘/机械臂/夹爪积分增益，None表示使用环境默认值
+DEFAULT_EFFORT_LIMITS = None  # 20维电机力矩限幅，None表示使用环境默认值
+DEFAULT_OBJECT_QPOS = None  # 被运输物体初始位姿x,y,z,qw,qx,qy,qz，None表示使用XML初始值
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from developsuit.controllers.sliding_mode_arm_controller import SingleArmSlidingModeImpedanceController
+from developsuit.envs.env import PiBotEnv
+from developsuit.utils.transform_utils import normalize_quat_wxyz, quat2axisangle, quat2mat, mat2quat
+
+
+def _float_list(value):
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [float(item) for item in value]
+    return [float(item) for item in str(value).split(",") if item.strip()]
+
+
+def _bool_arg(value):
+    if isinstance(value, bool):
+        return value
+    lowered = str(value).strip().lower()
+    if lowered in ("1", "true", "yes", "y", "on"):
+        return True
+    if lowered in ("0", "false", "no", "n", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected a boolean value, got {value!r}")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Dual-mobile-robot SMC grasp demo for developsuit.envs.env.PiBotEnv.")
+    parser.add_argument("--show", action="store_true", default=DEFAULT_SHOW, help="Open the MuJoCo passive viewer.")
+    parser.add_argument("--dt", type=float, default=DEFAULT_CONTROL_DT, help="Control timestep.")
+    parser.add_argument("--physics-timestep", type=float, default=DEFAULT_PHYSICS_TIMESTEP, help="Override XML physics timestep.")
+    parser.add_argument("--render-period", type=float, default=DEFAULT_RENDER_PERIOD, help="Viewer sync period in seconds.")
+    parser.add_argument("--xml-path", type=str, default=str(DEFAULT_XML_PATH), help="Path to the dual mobile_robot.xml file.")
+    parser.add_argument("--terrain-collision-mode", choices=("flat", "lunar"), default=DEFAULT_TERRAIN_COLLISION_MODE, help="Use with lunar XML: flat renders hfield over hidden flat contact; lunar collides with the hfield.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Random seed used by env.reset().")
+    parser.add_argument("--print-interval", type=int, default=DEFAULT_PRINT_INTERVAL, help="Status print interval in control steps.")
+    parser.add_argument("--verbose-steps", type=int, default=DEFAULT_VERBOSE_STEPS, help="Print every control step for the first N steps of each phase.")
+    parser.add_argument("--use-observer-estimates-for-control", type=_bool_arg, default=DEFAULT_USE_OBSERVER_ESTIMATES_FOR_CONTROL, help="Use estimated x_i,d/dx_i,d/ddx_i,d instead of true desired object trajectory in SMC control phases.")
+    parser.add_argument("--use-estimated-object-parameters-for-load-distribution", type=_bool_arg, default=DEFAULT_USE_ESTIMATED_OBJECT_PARAMETERS_FOR_LOAD_DISTRIBUTION, help="Use quasi-static estimated object mass and COM offset to build W_g for QP load distribution.")
+    parser.add_argument("--smc-reference-mode", type=str, choices=("xd", "xc"), default=DEFAULT_SMC_REFERENCE_MODE, help="SMC reference source: xd tracks the desired EEF trajectory directly; xc filters xd through internal-force impedance first.")
+
+    parser.add_argument("--hold-steps", type=int, default=DEFAULT_HOLD_STEPS, help="Step 1 control steps to hold the initial dual-arm joint targets.")
+
+    parser.add_argument("--grasp-site-1", type=str, default=DEFAULT_GRASP_SITE_1, help="Object grasp site tracked by robot 1.")
+    parser.add_argument("--grasp-site-2", type=str, default=DEFAULT_GRASP_SITE_2, help="Object grasp site tracked by robot 2.")
+    parser.add_argument("--align-steps", type=int, default=DEFAULT_ALIGN_STEPS, help="Step 2 control steps to align both EEFs with object grasp sites.")
+    parser.add_argument("--max-arm-joint-speed", type=float, default=DEFAULT_MAX_ARM_JOINT_SPEED, help="Maximum arm joint speed in rad/s during IK approach.")
+    parser.add_argument("--ik-replan-interval", type=int, default=DEFAULT_IK_REPLAN_INTERVAL, help="Recompute IK every N step-2 approach control steps.")
+
+    parser.add_argument("--close-steps", type=int, default=DEFAULT_CLOSE_STEPS, help="Step 3 control steps to keep arms still and close both grippers.")
+    parser.add_argument("--gripper-close-qpos", type=float, default=DEFAULT_GRIPPER_CLOSE_QPOS, help="Step 3 active gripper joint target qpos.")
+
+    parser.add_argument("--weld-hold-steps", type=int, default=DEFAULT_WELD_HOLD_STEPS, help="Step 4 SMC control steps after optionally activating grasp welds.")
+    parser.add_argument("--enable-grasp-weld", type=_bool_arg, default=DEFAULT_ENABLE_GRASP_WELD, help="Whether to activate rigid grasp welds before step 4.")
+
+    parser.add_argument("--lift-steps", type=int, default=DEFAULT_LIFT_STEPS, help="Step 5 SMC control steps to lift the grasped object.")
+    parser.add_argument("--lift-height", type=float, default=DEFAULT_LIFT_HEIGHT, help="Step 5 world-frame z lift height in meters.")
+
+    parser.add_argument("--final-hold-steps", type=int, default=DEFAULT_FINAL_HOLD_STEPS, help="Step 6 SMC control steps to hold the lifted object.")
+
+    parser.add_argument("--step7-steps", type=int, default=DEFAULT_STEP7_STEPS, help="Step 7 SMC control steps for a world-frame YOZ object circle.")
+    parser.add_argument("--step7-circle-radius", type=float, default=DEFAULT_STEP7_CIRCLE_RADIUS, help="Step 7 object circle radius in meters.")
+    parser.add_argument("--step7-circle-period", type=float, default=DEFAULT_STEP7_CIRCLE_PERIOD, help="Step 7 object circle period in seconds.")
+
+    parser.add_argument("--disturbance-steps", type=int, default=DEFAULT_DISTURBANCE_STEPS, help="Step 8 control steps to hold EEF targets while applying mount position disturbance.")
+    parser.add_argument("--disturbance-mode", type=str, choices=("none", "sine", "white_noise"), default=DEFAULT_DISTURBANCE_MODE, help="Step 8 mount disturbance mode.")
+    parser.add_argument("--mount-position-limits", type=_float_list, default=DEFAULT_MOUNT_POSITION_LIMITS, help="Scalar or 6-D mount position disturbance clipping limits: dx,dy,dz,roll,pitch,yaw.")
+    parser.add_argument("--sine-disturbance-amplitude", type=_float_list, default=DEFAULT_SINE_DISTURBANCE_AMPLITUDE, help="Scalar, 6-D, or 12-D sine position disturbance amplitude: dx,dy,dz,roll,pitch,yaw.")
+    parser.add_argument("--sine-disturbance-frequency", type=float, default=DEFAULT_SINE_DISTURBANCE_FREQUENCY, help="Sine disturbance frequency in Hz.")
+    parser.add_argument("--sine-disturbance-phase", type=float, default=DEFAULT_SINE_DISTURBANCE_PHASE, help="Sine disturbance phase in rad.")
+    parser.add_argument("--white-noise-disturbance-mean", type=_float_list, default=DEFAULT_WHITE_NOISE_DISTURBANCE_MEAN, help="Scalar, 6-D, or 12-D white-noise position disturbance mean.")
+    parser.add_argument("--white-noise-disturbance-std", type=_float_list, default=DEFAULT_WHITE_NOISE_DISTURBANCE_STD, help="Scalar, 6-D, or 12-D white-noise position disturbance std.")
+    parser.add_argument("--post-disturbance-hold-steps", type=int, default=DEFAULT_POST_DISTURBANCE_HOLD_STEPS, help="Step 9 SMC control steps to hold the same object target after mount disturbance.")
+
+    parser.add_argument("--smc-task-kp", type=_float_list, default=DEFAULT_SMC_TASK_KP, help="Scalar or 6-D task-space Kx.")
+    parser.add_argument("--smc-damping-ratio", type=_float_list, default=DEFAULT_SMC_DAMPING_RATIO, help="Scalar or 6-D damping ratio.")
+    parser.add_argument("--smc-lambda", type=_float_list, default=DEFAULT_SMC_LAMBDA, help="Scalar or 6-D Lambda in s=e_dot+Lambda*e.")
+    parser.add_argument("--smc-gain", type=_float_list, default=DEFAULT_SMC_GAIN, help="Scalar or 6-D sliding gain Ks.")
+    parser.add_argument("--smc-boundary-layer", type=_float_list, default=DEFAULT_SMC_BOUNDARY_LAYER, help="Scalar or 6-D boundary layer eps.")
+    parser.add_argument("--smc-wrench-limit", type=_float_list, default=DEFAULT_SMC_WRENCH_LIMIT, help="Scalar or 6-D SMC task wrench limit.")
+    parser.add_argument("--smc-torque-limit", type=_float_list, default=DEFAULT_SMC_TORQUE_LIMIT, help="Scalar or 6-D SMC joint torque limit.")
+    parser.add_argument("--smc-use-bias-compensation", type=_bool_arg, default=DEFAULT_SMC_USE_BIAS_COMPENSATION, help="Whether SMC adds qfrc_bias.")
+
+    parser.add_argument("--internal-force-impedance-mass", type=_float_list, default=DEFAULT_INTERNAL_FORCE_IMPEDANCE_MASS, help="Scalar, 6-D, or 12-D internal-force impedance virtual mass.")
+    parser.add_argument("--internal-force-impedance-stiffness", type=_float_list, default=DEFAULT_INTERNAL_FORCE_IMPEDANCE_STIFFNESS, help="Scalar, 6-D, or 12-D internal-force impedance virtual stiffness.")
+    parser.add_argument("--internal-force-impedance-damping", type=_float_list, default=DEFAULT_INTERNAL_FORCE_IMPEDANCE_DAMPING, help="Scalar, 6-D, or 12-D internal-force impedance virtual damping; omit for critical damping.")
+    parser.add_argument("--desired-internal-wrench", type=_float_list, default=DEFAULT_DESIRED_INTERNAL_WRENCH, help="Scalar, 6-D, or 12-D desired internal wrench [Fx,Fy,Fz,Mx,My,Mz].")
+    parser.add_argument("--internal-wrench-lpf-cutoff-hz", type=float, default=DEFAULT_INTERNAL_WRENCH_LPF_CUTOFF_HZ, help="First-order low-pass cutoff for internal wrench before x_c impedance; <=0 disables filtering.")
+    parser.add_argument("--load-distribution-alpha-f", type=float, default=DEFAULT_LOAD_DISTRIBUTION_ALPHA_F, help="QP load distribution force weight coefficient alpha_f.")
+    parser.add_argument("--load-distribution-alpha-tau", type=float, default=DEFAULT_LOAD_DISTRIBUTION_ALPHA_TAU, help="QP load distribution torque weight coefficient alpha_tau.")
+    parser.add_argument("--f-ee-safe-limits", type=_float_list, default=DEFAULT_F_EE_SAFE_LIMITS, help="Scalar, 6-D, or 12-D safe EEF wrench limits for QP load distribution.")
+    parser.add_argument("--internal-force-acceleration-limit", type=_float_list, default=DEFAULT_INTERNAL_FORCE_ACCELERATION_LIMIT, help="Scalar, 6-D, or 12-D x_c acceleration limit; omit for no limit.")
+    parser.add_argument("--internal-force-velocity-limit", type=_float_list, default=DEFAULT_INTERNAL_FORCE_VELOCITY_LIMIT, help="Scalar, 6-D, or 12-D x_c velocity limit; omit for no limit.")
+    parser.add_argument("--internal-force-coupling-gain", type=_float_list, default=DEFAULT_INTERNAL_FORCE_COUPLING_GAIN, help="Scalar or 2-D coupling gain for the paper s_i integral term.")
+
+    parser.add_argument("--xir-observer-enabled", type=_bool_arg, default=DEFAULT_XIR_OBSERVER_ENABLED, help="Whether to maintain the paper-style x_i,r observer estimate.")
+    parser.add_argument("--xir-observer-gain-mode", type=str, choices=("constant", "adaptive"), default=DEFAULT_XIR_OBSERVER_GAIN_MODE, help="x_i,r observer gain mode: constant uses --xir-observer-k-sign; adaptive maintains k3_ir and generates k1_ir.")
+    parser.add_argument("--xir-observer-k-sign", type=_float_list, default=DEFAULT_XIR_OBSERVER_K_SIGN, help="Scalar, 6-D, or 12-D sign-term gain for x_i,r observer.")
+    parser.add_argument("--xir-observer-k-linear", type=_float_list, default=DEFAULT_XIR_OBSERVER_K_LINEAR, help="Scalar, 6-D, or 12-D linear gain for x_i,r observer.")
+    parser.add_argument("--xir-observer-k3-initial", type=_float_list, default=DEFAULT_XIR_OBSERVER_K3_INITIAL, help="Scalar, 2-D, 6-D, or 12-D initial k3_ir for adaptive x_i,r observer.")
+    parser.add_argument("--xir-observer-k3-adaptation-gain", type=_float_list, default=DEFAULT_XIR_OBSERVER_K3_ADAPTATION_GAIN, help="Scalar, 6-D, or 12-D Gamma_ir diagonal for k3_ir adaptation.")
+    parser.add_argument("--xir-observer-k3-min", type=float, default=DEFAULT_XIR_OBSERVER_K3_MIN, help="Projection lower bound for adaptive k3_ir.")
+    parser.add_argument("--xir-observer-k3-max", type=float, default=DEFAULT_XIR_OBSERVER_K3_MAX, help="Projection upper bound for adaptive k3_ir.")
+    parser.add_argument("--xir-observer-initial-error", type=_float_list, default=DEFAULT_XIR_OBSERVER_INITIAL_ERROR, help="Scalar, 6-D, or 12-D initial estimate error [dx,dy,dz,rx,ry,rz].")
+
+    parser.add_argument("--xd-observer-enabled", type=_bool_arg, default=DEFAULT_XD_OBSERVER_ENABLED, help="Whether to maintain the paper-style third-order x_i,d observer.")
+    parser.add_argument("--xd-observer-gain-mode", type=str, choices=("constant", "adaptive"), default=DEFAULT_XD_OBSERVER_GAIN_MODE, help="x_i,d observer gain mode: constant uses fixed KX/KV/KA; adaptive maintains KX/KV/KA states.")
+    parser.add_argument("--xd-observer-kx-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KX_GAIN, help="Scalar, 6-D, or 12-D gain for KX*sig^alpha(e_x).")
+    parser.add_argument("--xd-observer-kv-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KV_GAIN, help="Scalar, 6-D, or 12-D gain for KV*sig^beta(e_v).")
+    parser.add_argument("--xd-observer-ka-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KA_GAIN, help="Scalar, 6-D, or 12-D gain for KA*(sign(e_a)+sig^gamma(e_a)).")
+    parser.add_argument("--xd-observer-kx-adaptation-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KX_ADAPTATION_GAIN, help="Scalar, 6-D, or 12-D Gamma1 diagonal for KX adaptation.")
+    parser.add_argument("--xd-observer-kv-adaptation-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KV_ADAPTATION_GAIN, help="Scalar, 6-D, or 12-D Gamma2 diagonal for KV adaptation.")
+    parser.add_argument("--xd-observer-ka-adaptation-gain", type=_float_list, default=DEFAULT_XD_OBSERVER_KA_ADAPTATION_GAIN, help="Scalar, 6-D, or 12-D Gamma3 diagonal for KA adaptation.")
+    parser.add_argument("--xd-observer-gain-min", type=float, default=DEFAULT_XD_OBSERVER_GAIN_MIN, help="Projection lower bound for adaptive KX/KV/KA.")
+    parser.add_argument("--xd-observer-gain-max", type=float, default=DEFAULT_XD_OBSERVER_GAIN_MAX, help="Projection upper bound for adaptive KX/KV/KA.")
+    parser.add_argument("--xd-observer-alpha", type=_float_list, default=DEFAULT_XD_OBSERVER_ALPHA, help="Scalar, 6-D, or 12-D alpha exponent for sig^alpha(e_x).")
+    parser.add_argument("--xd-observer-beta", type=_float_list, default=DEFAULT_XD_OBSERVER_BETA, help="Scalar, 6-D, or 12-D beta exponent for sig^beta(e_v).")
+    parser.add_argument("--xd-observer-gamma", type=_float_list, default=DEFAULT_XD_OBSERVER_GAMMA, help="Scalar, 6-D, or 12-D gamma exponent for sig^gamma(e_a).")
+    parser.add_argument("--xd-observer-initial-pose-error", type=_float_list, default=DEFAULT_XD_OBSERVER_INITIAL_POSE_ERROR, help="Scalar, 6-D, or 12-D initial x_d estimate error.")
+    parser.add_argument("--xd-observer-initial-twist-error", type=_float_list, default=DEFAULT_XD_OBSERVER_INITIAL_TWIST_ERROR, help="Scalar, 6-D, or 12-D initial dx_d estimate error.")
+    parser.add_argument("--xd-observer-initial-acc-error", type=_float_list, default=DEFAULT_XD_OBSERVER_INITIAL_ACC_ERROR, help="Scalar, 6-D, or 12-D initial ddx_d estimate error.")
+
+    parser.add_argument("--qs-object-parameter-estimation-enabled", type=_bool_arg, default=DEFAULT_QS_OBJECT_PARAMETER_ESTIMATION_ENABLED, help="Whether to maintain quasi-static mass and COM estimates.")
+    parser.add_argument("--qs-wrench-lpf-alpha", type=float, default=DEFAULT_QS_WRENCH_LPF_ALPHA, help="LPF alpha for summed object-reference wrench.")
+    parser.add_argument("--qs-vel-thresh", type=float, default=DEFAULT_QS_VEL_THRESH, help="Quasi-static velocity norm threshold in m/s.")
+    parser.add_argument("--qs-acc-thresh", type=float, default=DEFAULT_QS_ACC_THRESH, help="Quasi-static linear acceleration norm threshold in m/s^2.")
+    parser.add_argument("--qs-omega-thresh", type=float, default=DEFAULT_QS_OMEGA_THRESH, help="Quasi-static angular velocity norm threshold in rad/s.")
+    parser.add_argument("--qs-wrench-rate-thresh", type=float, default=DEFAULT_QS_WRENCH_RATE_THRESH, help="Quasi-static LPF wrench step-change norm threshold.")
+    parser.add_argument("--qs-estimation-window-size", type=int, default=DEFAULT_QS_ESTIMATION_WINDOW_SIZE, help="Number of quasi-static samples before median update.")
+    parser.add_argument("--qs-clear-window-on-nonstatic", type=_bool_arg, default=DEFAULT_QS_CLEAR_WINDOW_ON_NONSTATIC, help="Clear the quasi-static sample window whenever a non-quasi-static step is detected.")
+    parser.add_argument("--mass-min", type=float, default=DEFAULT_MASS_MIN, help="Lower bound for quasi-static mass estimate.")
+    parser.add_argument("--mass-max", type=float, default=DEFAULT_MASS_MAX, help="Upper bound for quasi-static mass estimate.")
+    parser.add_argument("--default-com-z-from-ref", type=float, default=DEFAULT_DEFAULT_COM_Z_FROM_REF, help="Default/held z component of COM offset from object reference.")
+    parser.add_argument("--com-min", type=_float_list, default=DEFAULT_COM_MIN, help="3-D lower bound for COM offset estimate.")
+    parser.add_argument("--com-max", type=_float_list, default=DEFAULT_COM_MAX, help="3-D upper bound for COM offset estimate.")
+    parser.add_argument("--object-mass-est-initial", type=float, default=DEFAULT_OBJECT_MASS_EST_INITIAL, help="Initial mass estimate; omit to use MuJoCo true mass.")
+    parser.add_argument("--object-com-from-ref-world-est-initial", type=_float_list, default=DEFAULT_OBJECT_COM_FROM_REF_WORLD_EST_INITIAL, help="Initial 3-D COM offset estimate; omit to use MuJoCo true COM offset.")
+
+    parser.add_argument("--wrench-plot-path", type=str, default=DEFAULT_WRENCH_PLOT_PATH, help="Path to save the dual EEF world-frame wrench plot.")
+    parser.add_argument("--internal-wrench-plot-path", type=str, default=DEFAULT_INTERNAL_WRENCH_PLOT_PATH, help="Path to save the load-distribution residual internal wrench plot.")
+    parser.add_argument("--load-distribution-plot-path", type=str, default=DEFAULT_LOAD_DISTRIBUTION_PLOT_PATH, help="Path to save the allocated expected EEF wrench F_E_ee_world plot.")
+    parser.add_argument("--qs-object-parameter-plot-path", type=str, default=DEFAULT_QS_OBJECT_PARAMETER_PLOT_PATH, help="Path to save the quasi-static mass and COM estimate plot.")
+    parser.add_argument("--xir-estimation-plot-path", type=str, default=DEFAULT_XIR_ESTIMATION_PLOT_PATH, help="Path to save the x_i,r estimation error plot.")
+    parser.add_argument("--xd-estimation-plot-path", type=str, default=DEFAULT_XD_ESTIMATION_PLOT_PATH, help="Path to save the x_i,d third-order estimation error plot.")
+    parser.add_argument("--mount-disturbance-plot-path", type=str, default=DEFAULT_MOUNT_DISTURBANCE_PLOT_PATH, help="Path to save the step-8 mount position disturbance plot.")
+    parser.add_argument("--object-tracking-plot-path", type=str, default=DEFAULT_OBJECT_TRACKING_PLOT_PATH, help="Path to save object actual/desired position and error plot.")
+    parser.add_argument("--show-wrench-plot", action="store_true", default=DEFAULT_SHOW_WRENCH_PLOT, help="Show the wrench plot window after simulation.")
+
+    parser.add_argument("--kp", type=_float_list, default=DEFAULT_KP, help="Scalar or comma-separated 20-D PD kp.")
+    parser.add_argument("--damping-ratio", type=_float_list, default=DEFAULT_DAMPING_RATIO, help="Scalar or comma-separated 20-D damping ratio.")
+    parser.add_argument("--gripper-kp", type=float, default=DEFAULT_GRIPPER_KP, help="Override active gripper joint kp only.")
+    parser.add_argument("--gripper-damping-ratio", type=float, default=DEFAULT_GRIPPER_DAMPING_RATIO, help="Override active gripper damping ratio only.")
+    parser.add_argument("--ki", type=_float_list, default=DEFAULT_KI, help="Scalar or comma-separated 20-D integral gain.")
+    parser.add_argument("--effort-limits", type=_float_list, default=DEFAULT_EFFORT_LIMITS, help="Scalar or comma-separated 20-D torque limits.")
+    parser.add_argument("--object-qpos", type=_float_list, default=DEFAULT_OBJECT_QPOS, help="Comma-separated initial object qpos: x,y,z,qw,qx,qy,qz.")
+
+    args = parser.parse_args()
+    if args.dt <= 0.0:
+        parser.error("--dt must be > 0")
+    if args.physics_timestep is not None and args.physics_timestep <= 0.0:
+        parser.error("--physics-timestep must be > 0")
+    if args.render_period < 0.0:
+        parser.error("--render-period must be >= 0")
+    if args.print_interval < 1:
+        parser.error("--print-interval must be >= 1")
+    if args.verbose_steps < 0:
+        parser.error("--verbose-steps must be >= 0")
+    for name in ("hold_steps", "align_steps", "close_steps", "weld_hold_steps", "lift_steps", "final_hold_steps", "step7_steps", "disturbance_steps", "post_disturbance_hold_steps"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be >= 0")
+    if args.hold_steps + args.align_steps + args.close_steps + args.weld_hold_steps + args.lift_steps + args.final_hold_steps + args.step7_steps + args.disturbance_steps + args.post_disturbance_hold_steps < 1:
+        parser.error("at least one phase must have positive steps")
+    if not -0.91 <= args.gripper_close_qpos <= 0.0:
+        parser.error("--gripper-close-qpos must be in XML joint range [-0.91, 0]")
+    if args.lift_height < 0.0:
+        parser.error("--lift-height must be >= 0")
+    if args.step7_circle_radius < 0.0:
+        parser.error("--step7-circle-radius must be >= 0")
+    if args.step7_circle_period <= 0.0:
+        parser.error("--step7-circle-period must be > 0")
+    if args.sine_disturbance_frequency < 0.0:
+        parser.error("--sine-disturbance-frequency must be >= 0")
+    if args.max_arm_joint_speed <= 0.0:
+        parser.error("--max-arm-joint-speed must be > 0")
+    if args.ik_replan_interval < 1:
+        parser.error("--ik-replan-interval must be >= 1")
+    if args.object_qpos is not None and len(args.object_qpos) != 7:
+        parser.error("--object-qpos must have 7 values")
+    for arg_name in (
+        "smc_task_kp",
+        "smc_damping_ratio",
+        "smc_lambda",
+        "smc_gain",
+        "smc_boundary_layer",
+        "smc_wrench_limit",
+        "smc_torque_limit",
+    ):
+        values = np.asarray(getattr(args, arg_name), dtype=np.float64).reshape(-1)
+        if values.size not in (1, 6):
+            parser.error(f"--{arg_name.replace('_', '-')} must have 1 or 6 values")
+    if np.any(np.asarray(args.smc_boundary_layer, dtype=np.float64).reshape(-1) <= 0.0):
+        parser.error("--smc-boundary-layer must be > 0")
+    for name in (
+        "sine_disturbance_amplitude",
+        "white_noise_disturbance_mean",
+        "white_noise_disturbance_std",
+    ):
+        value = getattr(args, name)
+        if value is not None and len(value) not in (1, 6, 12):
+            parser.error(f"--{name.replace('_', '-')} must have 1, 6, or 12 values")
+    if args.mount_position_limits is not None and len(args.mount_position_limits) not in (1, 6):
+        parser.error("--mount-position-limits must have 1 or 6 values")
+    if np.any(np.asarray(args.mount_position_limits, dtype=np.float64) < 0.0):
+        parser.error("--mount-position-limits must be >= 0")
+    if np.any(np.asarray(args.white_noise_disturbance_std, dtype=np.float64) < 0.0):
+        parser.error("--white-noise-disturbance-std must be >= 0")
+    for name in (
+        "internal_force_impedance_mass",
+        "internal_force_impedance_stiffness",
+        "internal_force_impedance_damping",
+        "desired_internal_wrench",
+        "f_ee_safe_limits",
+        "internal_force_acceleration_limit",
+        "internal_force_velocity_limit",
+        "xir_observer_k_sign",
+        "xir_observer_k_linear",
+        "xir_observer_k3_adaptation_gain",
+        "xir_observer_initial_error",
+        "xd_observer_kx_gain",
+        "xd_observer_kv_gain",
+        "xd_observer_ka_gain",
+        "xd_observer_kx_adaptation_gain",
+        "xd_observer_kv_adaptation_gain",
+        "xd_observer_ka_adaptation_gain",
+        "xd_observer_alpha",
+        "xd_observer_beta",
+        "xd_observer_gamma",
+        "xd_observer_initial_pose_error",
+        "xd_observer_initial_twist_error",
+        "xd_observer_initial_acc_error",
+    ):
+        value = getattr(args, name)
+        if value is not None and len(value) not in (1, 6, 12):
+            parser.error(f"--{name.replace('_', '-')} must have 1, 6, or 12 values")
+    if args.xir_observer_k3_initial is not None and len(args.xir_observer_k3_initial) not in (1, 2, 6, 12):
+        parser.error("--xir-observer-k3-initial must have 1, 2, 6, or 12 values")
+    if args.xir_observer_k3_min < 0.0:
+        parser.error("--xir-observer-k3-min must be >= 0")
+    if args.xir_observer_k3_max < args.xir_observer_k3_min:
+        parser.error("--xir-observer-k3-max must be >= --xir-observer-k3-min")
+    if args.xd_observer_gain_min < 0.0:
+        parser.error("--xd-observer-gain-min must be >= 0")
+    if args.xd_observer_gain_max < args.xd_observer_gain_min:
+        parser.error("--xd-observer-gain-max must be >= --xd-observer-gain-min")
+    if args.internal_force_coupling_gain is not None and len(args.internal_force_coupling_gain) not in (1, 2):
+        parser.error("--internal-force-coupling-gain must have 1 or 2 values")
+    if args.internal_wrench_lpf_cutoff_hz < 0.0:
+        parser.error("--internal-wrench-lpf-cutoff-hz must be >= 0")
+    if args.load_distribution_alpha_f <= 0.0:
+        parser.error("--load-distribution-alpha-f must be > 0")
+    if args.load_distribution_alpha_tau <= 0.0:
+        parser.error("--load-distribution-alpha-tau must be > 0")
+    if args.f_ee_safe_limits is not None and np.any(np.asarray(args.f_ee_safe_limits, dtype=np.float64) <= 0.0):
+        parser.error("--f-ee-safe-limits values must be > 0")
+    for name in ("xd_observer_alpha", "xd_observer_beta", "xd_observer_gamma"):
+        value = np.asarray(getattr(args, name), dtype=np.float64)
+        if np.any(value <= 0.0) or np.any(value >= 1.0):
+            parser.error(f"--{name.replace('_', '-')} values must be in (0, 1)")
+    if not 0.0 < args.qs_wrench_lpf_alpha <= 1.0:
+        parser.error("--qs-wrench-lpf-alpha must be in (0, 1]")
+    for name in ("qs_vel_thresh", "qs_acc_thresh", "qs_omega_thresh", "qs_wrench_rate_thresh"):
+        if getattr(args, name) < 0.0:
+            parser.error(f"--{name.replace('_', '-')} must be >= 0")
+    if args.qs_estimation_window_size < 1:
+        parser.error("--qs-estimation-window-size must be >= 1")
+    if args.mass_min <= 0.0:
+        parser.error("--mass-min must be > 0")
+    if args.mass_max < args.mass_min:
+        parser.error("--mass-max must be >= --mass-min")
+    if args.com_min is None or len(args.com_min) != 3:
+        parser.error("--com-min must have 3 values")
+    if args.com_max is None or len(args.com_max) != 3:
+        parser.error("--com-max must have 3 values")
+    if np.any(np.asarray(args.com_max, dtype=np.float64) < np.asarray(args.com_min, dtype=np.float64)):
+        parser.error("--com-max values must be >= --com-min values")
+    if args.object_com_from_ref_world_est_initial is not None and len(args.object_com_from_ref_world_est_initial) != 3:
+        parser.error("--object-com-from-ref-world-est-initial must have 3 values")
+    return args
+
+
+def build_env_config(args):
+    config = {"render_period": args.render_period}
+    if args.physics_timestep is not None:
+        config["physics_timestep"] = args.physics_timestep
+    for key in ("kp", "damping_ratio", "ki", "effort_limits"):
+        value = getattr(args, key)
+        if value is not None:
+            config[key] = value[0] if len(value) == 1 else value
+    if args.gripper_kp is not None:
+        config["gripper_kp"] = args.gripper_kp
+    if args.gripper_damping_ratio is not None:
+        config["gripper_damping_ratio"] = args.gripper_damping_ratio
+    if args.object_qpos is not None:
+        config["object_init_qpos"] = args.object_qpos
+    config["use_estimated_grasp_matrix_for_control"] = bool(args.use_observer_estimates_for_control)
+    config["use_estimated_object_parameters_for_load_distribution"] = bool(
+        args.use_estimated_object_parameters_for_load_distribution
+    )
+    config["load_distribution_alpha_f"] = float(args.load_distribution_alpha_f)
+    config["load_distribution_alpha_tau"] = float(args.load_distribution_alpha_tau)
+    config["internal_wrench_lpf_cutoff_hz"] = float(args.internal_wrench_lpf_cutoff_hz)
+    config["F_EE_SAFE_LIMITS"] = coerce_robot_6d_param(
+        args.f_ee_safe_limits,
+        "f_ee_safe_limits",
+    ).tolist()
+    internal_mass = coerce_robot_6d_param(args.internal_force_impedance_mass, "internal_force_impedance_mass")
+    internal_stiffness = coerce_robot_6d_param(args.internal_force_impedance_stiffness, "internal_force_impedance_stiffness")
+    internal_damping = coerce_robot_6d_param(args.internal_force_impedance_damping, "internal_force_impedance_damping")
+    desired_internal_wrench = coerce_robot_6d_param(args.desired_internal_wrench, "desired_internal_wrench")
+    internal_acc_limit = coerce_robot_6d_param(args.internal_force_acceleration_limit, "internal_force_acceleration_limit")
+    internal_vel_limit = coerce_robot_6d_param(args.internal_force_velocity_limit, "internal_force_velocity_limit")
+    internal_force_configs = []
+    for robot_id in range(2):
+        controller_config = {}
+        if internal_mass is not None:
+            controller_config["mass"] = internal_mass[robot_id].tolist()
+        if internal_stiffness is not None:
+            controller_config["stiffness"] = internal_stiffness[robot_id].tolist()
+        if internal_damping is not None:
+            controller_config["damping"] = internal_damping[robot_id].tolist()
+        if desired_internal_wrench is not None:
+            controller_config["desired_internal_wrench"] = desired_internal_wrench[robot_id].tolist()
+        if internal_acc_limit is not None:
+            controller_config["acceleration_limit"] = internal_acc_limit[robot_id].tolist()
+        if internal_vel_limit is not None:
+            controller_config["velocity_limit"] = internal_vel_limit[robot_id].tolist()
+        internal_force_configs.append(controller_config)
+    config["internal_force_impedance"] = internal_force_configs
+    config["internal_force_coupling_gain"] = coerce_robot_scalar_param(
+        args.internal_force_coupling_gain,
+        "internal_force_coupling_gain",
+    ).tolist()
+    config["xir_observer_enabled"] = bool(args.xir_observer_enabled)
+    config["xir_observer_gain_mode"] = args.xir_observer_gain_mode
+    config["xir_observer_k_sign"] = coerce_robot_6d_param(
+        args.xir_observer_k_sign,
+        "xir_observer_k_sign",
+    ).tolist()
+    config["xir_observer_k_linear"] = coerce_robot_6d_param(
+        args.xir_observer_k_linear,
+        "xir_observer_k_linear",
+    ).tolist()
+    config["xir_observer_k3_initial"] = _scalar_or_values(args.xir_observer_k3_initial)
+    config["xir_observer_k3_adaptation_gain"] = coerce_robot_6d_param(
+        args.xir_observer_k3_adaptation_gain,
+        "xir_observer_k3_adaptation_gain",
+    ).tolist()
+    config["xir_observer_k3_min"] = args.xir_observer_k3_min
+    config["xir_observer_k3_max"] = args.xir_observer_k3_max
+    config["xir_observer_initial_error"] = coerce_robot_6d_param(
+        args.xir_observer_initial_error,
+        "xir_observer_initial_error",
+    ).tolist()
+    config["xd_observer_enabled"] = bool(args.xd_observer_enabled)
+    config["xd_observer_gain_mode"] = args.xd_observer_gain_mode
+    for config_key in (
+        "xd_observer_kx_gain",
+        "xd_observer_kv_gain",
+        "xd_observer_ka_gain",
+        "xd_observer_kx_adaptation_gain",
+        "xd_observer_kv_adaptation_gain",
+        "xd_observer_ka_adaptation_gain",
+        "xd_observer_alpha",
+        "xd_observer_beta",
+        "xd_observer_gamma",
+        "xd_observer_initial_pose_error",
+        "xd_observer_initial_twist_error",
+        "xd_observer_initial_acc_error",
+    ):
+        config[config_key] = coerce_robot_6d_param(
+            getattr(args, config_key),
+            config_key,
+        ).tolist()
+    config["xd_observer_gain_min"] = args.xd_observer_gain_min
+    config["xd_observer_gain_max"] = args.xd_observer_gain_max
+    config["qs_object_parameter_estimation_enabled"] = bool(args.qs_object_parameter_estimation_enabled)
+    config["qs_wrench_lpf_alpha"] = args.qs_wrench_lpf_alpha
+    config["qs_vel_thresh"] = args.qs_vel_thresh
+    config["qs_acc_thresh"] = args.qs_acc_thresh
+    config["qs_omega_thresh"] = args.qs_omega_thresh
+    config["qs_wrench_rate_thresh"] = args.qs_wrench_rate_thresh
+    config["qs_estimation_window_size"] = args.qs_estimation_window_size
+    config["qs_clear_window_on_nonstatic"] = bool(args.qs_clear_window_on_nonstatic)
+    config["mass_min"] = args.mass_min
+    config["mass_max"] = args.mass_max
+    config["default_com_z_from_ref"] = args.default_com_z_from_ref
+    config["com_min"] = args.com_min
+    config["com_max"] = args.com_max
+    if args.object_mass_est_initial is not None:
+        config["object_mass_est_initial"] = args.object_mass_est_initial
+    if args.object_com_from_ref_world_est_initial is not None:
+        config["object_com_from_ref_world_est_initial"] = args.object_com_from_ref_world_est_initial
+    return config
+
+
+def _scalar_or_values(values):
+    if isinstance(values, list) and len(values) == 1:
+        return values[0]
+    return values
+
+
+def coerce_robot_6d_param(value, name):
+    if value is None:
+        return None
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 1:
+        return np.full((2, 6), float(arr[0]), dtype=np.float64)
+    if arr.size == 6:
+        return np.tile(arr.reshape(1, 6), (2, 1))
+    if arr.size == 12:
+        return arr.reshape(2, 6)
+    raise ValueError(f"{name} must be scalar, 6-D, or 12-D, got {arr.size} values")
+
+
+def coerce_robot_scalar_param(value, name):
+    if value is None:
+        return np.ones(2, dtype=np.float64)
+    arr = np.asarray(value, dtype=np.float64).reshape(-1)
+    if arr.size == 1:
+        return np.full(2, float(arr[0]), dtype=np.float64)
+    if arr.size == 2:
+        return arr.copy()
+    raise ValueError(f"{name} must be scalar or 2-D, got {arr.size} values")
+
+
+def make_arm_joint_trajectory(current_action, target_action, max_joint_speed, dt):
+    start_action = np.asarray(current_action, dtype=np.float64).copy()
+    target_action = np.asarray(target_action, dtype=np.float64)
+    max_step = float(max_joint_speed) * float(dt)
+    arm_slices = (slice(3, 9), slice(13, 19))
+    deltas = []
+    for arm_slice in arm_slices:
+        current_qpos = start_action[arm_slice]
+        target_qpos = target_action[arm_slice]
+        deltas.append((target_qpos - current_qpos + np.pi) % (2.0 * np.pi) - np.pi)
+
+    max_delta = max(float(np.max(np.abs(delta))) for delta in deltas)
+    num_waypoints = max(1, int(np.ceil(max_delta / max_step)))
+    trajectory = []
+    for waypoint_id in range(1, num_waypoints + 1):
+        ratio = waypoint_id / num_waypoints
+        waypoint = start_action.copy()
+        for arm_slice, delta in zip(arm_slices, deltas):
+            waypoint[arm_slice] = start_action[arm_slice] + ratio * delta
+        trajectory.append(waypoint)
+    return trajectory
+
+
+def coerce_mount_position_offset(value, name):
+    offset = np.asarray(value, dtype=np.float64).reshape(-1)
+    if offset.size == 1:
+        return np.full((2, 6), float(offset[0]), dtype=np.float64)
+    if offset.size == 6:
+        return np.tile(offset.reshape(1, 6), (2, 1))
+    if offset.size == 12:
+        return offset.reshape(2, 6)
+    raise ValueError(f"{name} must be scalar, 6-D, or 12-D, got {offset.size} values")
+
+
+def coerce_mount_position_limits(value):
+    limits = np.asarray(value, dtype=np.float64).reshape(-1)
+    if limits.size == 1:
+        return np.full((2, 6), float(limits[0]), dtype=np.float64)
+    if limits.size == 6:
+        return np.tile(limits.reshape(1, 6), (2, 1))
+    raise ValueError(f"mount_position_limits must be scalar or 6-D, got {limits.size} values")
+
+
+def clip_mount_position_offset(offset, limits):
+    return np.clip(offset, -limits, limits)
+
+
+def make_mount_position_offset(args, disturbance_step, rng):
+    if args.disturbance_mode == "none":
+        return np.zeros((2, 6), dtype=np.float64)
+
+    if args.disturbance_mode == "sine":
+        amplitude = coerce_mount_position_offset(args.sine_disturbance_amplitude, "sine_disturbance_amplitude")
+        limits = coerce_mount_position_limits(args.mount_position_limits)
+        t = disturbance_step * args.dt
+        phase = 2.0 * np.pi * args.sine_disturbance_frequency * t + args.sine_disturbance_phase
+        return clip_mount_position_offset(amplitude * np.sin(phase), limits)
+
+    if args.disturbance_mode == "white_noise":
+        mean = coerce_mount_position_offset(args.white_noise_disturbance_mean, "white_noise_disturbance_mean")
+        std = coerce_mount_position_offset(args.white_noise_disturbance_std, "white_noise_disturbance_std")
+        limits = coerce_mount_position_limits(args.mount_position_limits)
+        return clip_mount_position_offset(mean + rng.normal(size=(2, 6)) * std, limits)
+
+    raise ValueError(f"unsupported disturbance mode: {args.disturbance_mode}")
+
+
+def make_smc_arm_controllers(env, args):
+    return [
+        SingleArmSlidingModeImpedanceController(
+            model=env.model,
+            data=env.data,
+            arm_joint_ids=arm_joint_ids,
+            arm_actuator_ids=arm_actuator_ids,
+            eef_site_id=env.eef_site_ids[robot_id],
+            arm_base_body_id=env.arm_base_body_ids[robot_id],
+            timestep=env.timestep_control,
+            task_kp=_scalar_or_values(args.smc_task_kp),
+            task_damping_ratio=_scalar_or_values(args.smc_damping_ratio),
+            sliding_lambda=_scalar_or_values(args.smc_lambda),
+            sliding_gain=_scalar_or_values(args.smc_gain),
+            boundary_layer=_scalar_or_values(args.smc_boundary_layer),
+            wrench_limits=_scalar_or_values(args.smc_wrench_limit),
+            torque_limits=_scalar_or_values(args.smc_torque_limit),
+            use_bias_compensation=args.smc_use_bias_compensation,
+        )
+        for robot_id, (arm_joint_ids, arm_actuator_ids) in enumerate(
+            (
+                (env.arm1_joint_ids, env.arm1_actuator_ids),
+                (env.arm2_joint_ids, env.arm2_actuator_ids),
+            )
+        )
+    ]
+
+
+def pose_delta_6d(first_pose, second_pose):
+    first_pose = np.asarray(first_pose, dtype=np.float64).reshape(7)
+    second_pose = np.asarray(second_pose, dtype=np.float64).reshape(7)
+    pos_delta = first_pose[:3] - second_pose[:3]
+    first_rot = quat2mat(normalize_quat_wxyz(first_pose[3:7]))
+    second_rot = quat2mat(normalize_quat_wxyz(second_pose[3:7]))
+    quat_delta = normalize_quat_wxyz(mat2quat(first_rot @ second_rot.T))
+    if quat_delta[0] < 0.0:
+        quat_delta = -quat_delta
+    return np.concatenate([pos_delta, quat2axisangle(quat_delta)])
+
+
+def quat_slerp(q0, q1, alpha):
+    q0 = normalize_quat_wxyz(q0)
+    q1 = normalize_quat_wxyz(q1)
+    dot = float(np.dot(q0, q1))
+    if dot < 0.0:
+        q1 = -q1
+        dot = -dot
+    dot = np.clip(dot, -1.0, 1.0)
+    if dot > 0.9995:
+        return normalize_quat_wxyz((1.0 - alpha) * q0 + alpha * q1)
+    theta_0 = np.arccos(dot)
+    sin_theta_0 = np.sin(theta_0)
+    theta = theta_0 * alpha
+    return normalize_quat_wxyz(
+        np.sin(theta_0 - theta) / sin_theta_0 * q0
+        + np.sin(theta) / sin_theta_0 * q1
+    )
+
+
+def smooth_pose_trajectory(start_poses, target_poses, step, total_steps, dt):
+    start_poses = np.asarray(start_poses, dtype=np.float64)
+    target_poses = np.asarray(target_poses, dtype=np.float64)
+    start_poses = start_poses.reshape(1, 7) if start_poses.ndim == 1 else start_poses.reshape(-1, 7)
+    target_poses = target_poses.reshape(1, 7) if target_poses.ndim == 1 else target_poses.reshape(-1, 7)
+    if start_poses.shape != target_poses.shape:
+        raise ValueError(f"start_poses and target_poses must have the same shape, got {start_poses.shape} and {target_poses.shape}")
+    num_poses = start_poses.shape[0]
+    if total_steps <= 1:
+        alpha = 1.0
+        alpha_dot = 0.0
+        alpha_ddot = 0.0
+    else:
+        duration = max(dt, (total_steps - 1) * dt)
+        u = np.clip(step / max(1, total_steps - 1), 0.0, 1.0)
+        alpha = 3.0 * u * u - 2.0 * u * u * u
+        alpha_dot = 6.0 * u * (1.0 - u) / duration
+        alpha_ddot = (6.0 - 12.0 * u) / (duration * duration)
+
+    poses = np.zeros((num_poses, 7), dtype=np.float64)
+    twists = np.zeros((num_poses, 6), dtype=np.float64)
+    accs = np.zeros((num_poses, 6), dtype=np.float64)
+    for robot_id in range(num_poses):
+        delta_pos = target_poses[robot_id, :3] - start_poses[robot_id, :3]
+        poses[robot_id, :3] = start_poses[robot_id, :3] + alpha * delta_pos
+        poses[robot_id, 3:7] = quat_slerp(start_poses[robot_id, 3:7], target_poses[robot_id, 3:7], alpha)
+        twists[robot_id, :3] = alpha_dot * delta_pos
+        accs[robot_id, :3] = alpha_ddot * delta_pos
+    return poses, twists, accs
+
+
+def eef_targets_from_estimated_object_trajectory(env, true_object_pose, true_eef_poses):
+    """Use x_i,d estimates to reconstruct each robot's desired EEF trajectory."""
+    true_object_pose = np.asarray(true_object_pose, dtype=np.float64).reshape(7)
+    true_eef_poses = np.asarray(true_eef_poses, dtype=np.float64).reshape(2, 7)
+    true_object_rot = quat2mat(true_object_pose[3:7])
+    xd_hat = env.xd_hat
+    dxd_hat = env.dxd_hat
+    ddxd_hat = env.ddxd_hat
+
+    poses = np.zeros((2, 7), dtype=np.float64)
+    twists = np.zeros((2, 6), dtype=np.float64)
+    accs = np.zeros((2, 6), dtype=np.float64)
+
+    for robot_id in range(2):
+        true_eef_rot = quat2mat(true_eef_poses[robot_id, 3:7])
+        offset_object = true_object_rot.T @ (true_eef_poses[robot_id, :3] - true_object_pose[:3])
+        rot_object = true_object_rot.T @ true_eef_rot
+
+        estimated_object_rot = quat2mat(xd_hat[robot_id, 3:7])
+        offset_world = estimated_object_rot @ offset_object
+        estimated_eef_rot = estimated_object_rot @ rot_object
+
+        poses[robot_id, :3] = xd_hat[robot_id, :3] + offset_world
+        poses[robot_id, 3:7] = normalize_quat_wxyz(mat2quat(estimated_eef_rot))
+        twists[robot_id, :3] = dxd_hat[robot_id, :3] + np.cross(dxd_hat[robot_id, 3:6], offset_world)
+        twists[robot_id, 3:6] = dxd_hat[robot_id, 3:6]
+        accs[robot_id, :3] = (
+            ddxd_hat[robot_id, :3]
+            + np.cross(ddxd_hat[robot_id, 3:6], offset_world)
+            + np.cross(dxd_hat[robot_id, 3:6], np.cross(dxd_hat[robot_id, 3:6], offset_world))
+        )
+        accs[robot_id, 3:6] = ddxd_hat[robot_id, 3:6]
+
+    return poses, twists, accs
+
+
+def append_eef_wrench_sample(wrench_log, phase_name, phase_step, info, env):
+    wrench_log["time"].append(float(info["time"]))
+    wrench_log["phase"].append(phase_name)
+    wrench_log["phase_step"].append(int(phase_step))
+    wrench_log["wrench_world"].append(env.eef_wrench_world.copy())
+
+
+def append_object_tracking_sample(object_tracking_log, phase_name, phase_step, info, env, desired_object_pose):
+    desired_object_pose = np.asarray(desired_object_pose, dtype=np.float64).reshape(7)
+    object_pose = env.object_pose.copy()
+    position_error = object_pose[:3] - desired_object_pose[:3]
+    pose_error = pose_delta_6d(object_pose, desired_object_pose)
+    object_tracking_log["time"].append(float(info["time"]))
+    object_tracking_log["phase"].append(phase_name)
+    object_tracking_log["phase_step"].append(int(phase_step))
+    object_tracking_log["object_position"].append(object_pose[:3].copy())
+    object_tracking_log["desired_position"].append(desired_object_pose[:3].copy())
+    object_tracking_log["position_error"].append(position_error.copy())
+    object_tracking_log["pose_error_6d"].append(pose_error.copy())
+
+
+def has_closed_grasp_weld(env):
+    return bool(np.all(env.grasp_weld_active.astype(bool)))
+
+
+def append_internal_wrench_sample(
+    internal_wrench_log,
+    phase_name,
+    phase_step,
+    info,
+    env,
+    use_estimated_grasp_matrix=False,
+    compute_internal_wrench=True,
+):
+    internal_wrench_log["time"].append(float(info["time"]))
+    internal_wrench_log["phase"].append(phase_name)
+    internal_wrench_log["phase_step"].append(int(phase_step))
+    qs_state = env.qs_object_parameter_estimation_state
+    internal_wrench_log.setdefault("object_mass_est", []).append(float(qs_state["mass_est"]))
+    internal_wrench_log.setdefault("object_mass_true", []).append(float(env.object_mass))
+    internal_wrench_log.setdefault("object_com_from_ref_world_est", []).append(
+        np.asarray(qs_state["com_from_ref_world_est"], dtype=np.float64).copy()
+    )
+    internal_wrench_log.setdefault("object_com_from_ref_world_true", []).append(env.object_com_from_ref_world.copy())
+    internal_wrench_log.setdefault("qs_is_quasi_static", []).append(bool(qs_state.get("is_quasi_static", False)))
+    internal_wrench_log.setdefault("qs_updated", []).append(bool(qs_state.get("updated", False)))
+    internal_wrench_log.setdefault("qs_window_size", []).append(int(qs_state.get("window_size", 0)))
+    internal_wrench_log.setdefault("qs_window_cleared", []).append(bool(qs_state.get("window_cleared", False)))
+    internal_wrench_log.setdefault("qs_wrench_lpf", []).append(
+        np.asarray(qs_state.get("W_ref_lpf", np.full(6, np.nan)), dtype=np.float64).copy()
+    )
+    filter_state = env.internal_wrench_filter_state
+    internal_wrench_log.setdefault("internal_wrench_lpf_ee_world", []).append(
+        np.asarray(filter_state["filtered_wrench_ee_world"], dtype=np.float64).copy()
+    )
+    internal_wrench_log.setdefault("internal_wrench_lpf_alpha", []).append(float(filter_state["alpha"]))
+    if not compute_internal_wrench:
+        nan_wrench = np.full((2, 6), np.nan, dtype=np.float64)
+        internal_wrench_log["internal_wrench_world"].append(nan_wrench)
+        internal_wrench_log.setdefault("internal_wrench_ee_local", []).append(nan_wrench)
+        internal_wrench_log.setdefault("F_E_ee_world", []).append(nan_wrench)
+        internal_wrench_log.setdefault("F_E_ee_local", []).append(nan_wrench)
+        internal_wrench_log.setdefault("F_E_ref_world", []).append(nan_wrench)
+        internal_wrench_log.setdefault("load_distribution_success", []).append(False)
+        internal_wrench_log.setdefault("load_distribution_balance_error", []).append(np.nan)
+        internal_wrench_log.setdefault("load_distribution_bounds_violation", []).append(np.nan)
+        internal_wrench_log["grasp_matrix_source"].append("weld_inactive")
+        return
+    grasp_matrix = env.estimated_grasp_matrix_blocks_world if use_estimated_grasp_matrix else env.grasp_matrix_blocks_world
+    components = env.compute_internal_wrench_components(grasp_matrix=grasp_matrix)
+    if use_estimated_grasp_matrix:
+        wrench = components["F_I_ee_local"].copy()
+        internal_wrench_log["internal_wrench_world"].append(wrench)
+        internal_wrench_log.setdefault("internal_wrench_ee_local", []).append(wrench)
+        internal_wrench_log["grasp_matrix_source"].append("estimated_xir")
+    else:
+        wrench = components["F_I_ee_local"].copy()
+        internal_wrench_log["internal_wrench_world"].append(wrench)
+        internal_wrench_log.setdefault("internal_wrench_ee_local", []).append(wrench)
+        internal_wrench_log["grasp_matrix_source"].append("true_xr")
+    internal_wrench_log.setdefault("F_E_ee_world", []).append(components["F_E_ee_world"].copy())
+    internal_wrench_log.setdefault("F_E_ee_local", []).append(components["F_E_ee_local"].copy())
+    internal_wrench_log.setdefault("F_E_ref_world", []).append(components["F_E_ref_world"].copy())
+    internal_wrench_log.setdefault("load_distribution_success", []).append(bool(components["load_distribution_success"]))
+    internal_wrench_log.setdefault("load_distribution_balance_error", []).append(float(components["load_distribution_balance_error"]))
+    internal_wrench_log.setdefault("load_distribution_bounds_violation", []).append(float(components["load_distribution_bounds_violation"]))
+
+
+def append_xir_estimation_sample(xir_log, phase_name, phase_step, info, env):
+    xir_log["time"].append(float(info["time"]))
+    xir_log["phase"].append(phase_name)
+    xir_log["phase_step"].append(int(phase_step))
+    xir_log["xr_real"].append(env.xr_real.copy())
+    xir_log["xir_hat"].append(env.xir_hat.copy())
+    xir_log["xir_error_world"].append(env.xir_error_world.copy())
+
+
+def append_xd_estimation_sample(xd_log, phase_name, phase_step, info, env, desired_pose, desired_twist, desired_acc):
+    xd_log["time"].append(float(info["time"]))
+    xd_log["phase"].append(phase_name)
+    xd_log["phase_step"].append(int(phase_step))
+    xd_log["xd_true_pose"].append(env.xd_true_pose.copy())
+    xd_log["dxd_true"].append(env.dxd_true.copy())
+    xd_log["ddxd_true"].append(env.ddxd_true.copy())
+    xd_log["xd_hat"].append(env.xd_hat.copy())
+    xd_log["dxd_hat"].append(env.dxd_hat.copy())
+    xd_log["ddxd_hat"].append(env.ddxd_hat.copy())
+    xd_log["xd_error_world"].append(env.xd_error_world.copy())
+    xd_log["dxd_error_world"].append(env.dxd_error_world.copy())
+    xd_log["ddxd_error_world"].append(env.ddxd_error_world.copy())
+
+
+def append_wrench_samples(
+    wrench_log,
+    internal_wrench_log,
+    phase_name,
+    phase_step,
+    info,
+    env,
+    object_tracking_log=None,
+    xir_log=None,
+    xd_log=None,
+    desired_object_pose=None,
+    desired_object_twist=None,
+    desired_object_acc=None,
+    update_xd_observer=True,
+    use_estimated_grasp_matrix=False,
+    compute_internal_wrench=True,
+):
+    if object_tracking_log is not None and desired_object_pose is not None:
+        append_object_tracking_sample(
+            object_tracking_log,
+            phase_name,
+            phase_step,
+            info,
+            env,
+            desired_object_pose,
+        )
+    if wrench_log is not None:
+        append_eef_wrench_sample(wrench_log, phase_name, phase_step, info, env)
+    if internal_wrench_log is not None:
+        append_internal_wrench_sample(
+            internal_wrench_log,
+            phase_name,
+            phase_step,
+            info,
+            env,
+            use_estimated_grasp_matrix=use_estimated_grasp_matrix,
+            compute_internal_wrench=compute_internal_wrench,
+        )
+    if xir_log is not None:
+        append_xir_estimation_sample(xir_log, phase_name, phase_step, info, env)
+    if xd_log is not None:
+        if desired_object_pose is None:
+            desired_object_pose = env.xr_real
+        if desired_object_twist is None:
+            desired_object_twist = np.zeros(6, dtype=np.float64)
+        if desired_object_acc is None:
+            desired_object_acc = np.zeros(6, dtype=np.float64)
+        if update_xd_observer:
+            env.update_xd_observer(desired_object_pose, desired_object_twist, desired_object_acc)
+        append_xd_estimation_sample(
+            xd_log,
+            phase_name,
+            phase_step,
+            info,
+            env,
+            desired_object_pose,
+            desired_object_twist,
+            desired_object_acc,
+        )
+
+
+def append_mount_disturbance_sample(mount_log, disturbance_step, info, env, nominal_mount_qpos, target_offset):
+    actual_offset = env.mount_qpos - nominal_mount_qpos
+    mount_log["time"].append(float(info["time"]))
+    mount_log["step"].append(int(disturbance_step))
+    mount_log["target_offset"].append(np.asarray(target_offset, dtype=np.float64).copy())
+    mount_log["actual_offset"].append(actual_offset.copy())
+    mount_log["tracking_error"].append(actual_offset - target_offset)
+
+
+def plot_eef_wrench_log(wrench_log, output_path=None, show=False):
+    if not wrench_log["time"]:
+        print("No EEF wrench samples were recorded; skip wrench plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip wrench plot.")
+        return
+
+    time = np.asarray(wrench_log["time"], dtype=np.float64)
+    phase = np.asarray(wrench_log["phase"], dtype=object)
+    wrench = np.asarray(wrench_log["wrench_world"], dtype=np.float64)
+    component_names = ("Fx", "Fy", "Fz", "Mx", "My", "Mz")
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7), sharex=True)
+    for robot_id in range(2):
+        force_ax = axes[robot_id, 0]
+        torque_ax = axes[robot_id, 1]
+        for axis_id in range(3):
+            force_ax.plot(time, wrench[:, robot_id, axis_id], label=component_names[axis_id])
+            torque_ax.plot(time, wrench[:, robot_id, axis_id + 3], label=component_names[axis_id + 3])
+        force_ax.set_ylabel(f"robot {robot_id + 1}\nforce (N)")
+        torque_ax.set_ylabel(f"robot {robot_id + 1}\ntorque (N*m)")
+        force_ax.grid(True, alpha=0.3)
+        torque_ax.grid(True, alpha=0.3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes.ravel():
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    axes[0, 0].legend(loc="upper right")
+    axes[0, 1].legend(loc="upper right")
+    axes[1, 0].set_xlabel("time (s)")
+    axes[1, 1].set_xlabel("time (s)")
+    fig.suptitle("Dual end-effector wrench in world frame")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved dual EEF wrench plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_internal_wrench_log(internal_wrench_log, output_path=None, show=False):
+    if not internal_wrench_log["time"]:
+        print("No internal wrench samples were recorded; skip internal wrench plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip internal wrench plot.")
+        return
+
+    time = np.asarray(internal_wrench_log["time"], dtype=np.float64)
+    phase = np.asarray(internal_wrench_log["phase"], dtype=object)
+    internal_wrench_key = "internal_wrench_ee_local" if "internal_wrench_ee_local" in internal_wrench_log else "internal_wrench_world"
+    internal_wrench = np.asarray(internal_wrench_log[internal_wrench_key], dtype=np.float64)
+    sources = internal_wrench_log.get("grasp_matrix_source", [])
+    source_text = str(sources[-1]) if sources else "unknown"
+    component_names = ("Fx", "Fy", "Fz", "Mx", "My", "Mz")
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7), sharex=True)
+    for robot_id in range(2):
+        force_ax = axes[robot_id, 0]
+        torque_ax = axes[robot_id, 1]
+        for axis_id in range(3):
+            force_ax.plot(time, internal_wrench[:, robot_id, axis_id], label=component_names[axis_id])
+            torque_ax.plot(time, internal_wrench[:, robot_id, axis_id + 3], label=component_names[axis_id + 3])
+        force_ax.set_ylabel(f"robot {robot_id + 1}\ninternal force (N)")
+        torque_ax.set_ylabel(f"robot {robot_id + 1}\ninternal torque (N*m)")
+        force_ax.grid(True, alpha=0.3)
+        torque_ax.grid(True, alpha=0.3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes.ravel():
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    axes[0, 0].legend(loc="upper right")
+    axes[0, 1].legend(loc="upper right")
+    axes[1, 0].set_xlabel("time (s)")
+    axes[1, 1].set_xlabel("time (s)")
+    fig.suptitle(f"Load-allocation residual internal wrench from {source_text} local G blocks in EEF local frame")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved load-allocation residual internal wrench plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def summarize_load_distribution_log(internal_wrench_log):
+    if not internal_wrench_log["time"] or "F_E_ee_world" not in internal_wrench_log:
+        print("No load-distribution samples were recorded; skip F_E_ee diagnostics.")
+        return
+
+    F_E_ee_world = np.asarray(internal_wrench_log["F_E_ee_world"], dtype=np.float64)
+    if F_E_ee_world.ndim != 3 or F_E_ee_world.shape[1:] != (2, 6):
+        print(f"Unexpected F_E_ee_world shape {F_E_ee_world.shape}; skip F_E_ee diagnostics.")
+        return
+
+    finite_mask = np.isfinite(F_E_ee_world).all(axis=(1, 2))
+    success = np.asarray(
+        internal_wrench_log.get("load_distribution_success", np.zeros(F_E_ee_world.shape[0], dtype=bool)),
+        dtype=bool,
+    )
+    success_mask = finite_mask & success
+    total_count = int(F_E_ee_world.shape[0])
+    finite_count = int(np.count_nonzero(finite_mask))
+    success_count = int(np.count_nonzero(success_mask))
+    print(
+        "QP load distribution F_E_ee diagnostics: "
+        f"samples={total_count}, finite={finite_count}, success={success_count}, "
+        f"success_rate={success_count / max(finite_count, 1):.3f}"
+    )
+
+    balance_error = np.asarray(
+        internal_wrench_log.get("load_distribution_balance_error", np.full(total_count, np.nan)),
+        dtype=np.float64,
+    )
+    bounds_violation = np.asarray(
+        internal_wrench_log.get("load_distribution_bounds_violation", np.full(total_count, np.nan)),
+        dtype=np.float64,
+    )
+    if np.isfinite(balance_error).any():
+        print(f"  max balance error: {np.nanmax(balance_error):.6e}")
+    if np.isfinite(bounds_violation).any():
+        print(f"  max bounds violation: {np.nanmax(bounds_violation):.6e}")
+
+    if not success_mask.any():
+        return
+
+    F_success = F_E_ee_world[success_mask]
+    force_norm = np.linalg.norm(F_success[:, :, :3], axis=2)
+    torque_norm = np.linalg.norm(F_success[:, :, 3:6], axis=2)
+    max_abs_component = np.nanmax(np.abs(F_success), axis=0)
+    for robot_id in range(2):
+        print(
+            f"  robot {robot_id + 1} F_E_ee_world force_norm "
+            f"[min, max]=[{np.nanmin(force_norm[:, robot_id]):.6f}, {np.nanmax(force_norm[:, robot_id]):.6f}] N, "
+            f"torque_norm [min, max]=[{np.nanmin(torque_norm[:, robot_id]):.6f}, {np.nanmax(torque_norm[:, robot_id]):.6f}] N*m, "
+            f"max_abs_components={max_abs_component[robot_id]}"
+        )
+
+
+def plot_load_distribution_log(internal_wrench_log, output_path=None, show=False):
+    if not internal_wrench_log["time"] or "F_E_ee_world" not in internal_wrench_log:
+        print("No load-distribution samples were recorded; skip F_E_ee plot.")
+        return
+    summarize_load_distribution_log(internal_wrench_log)
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip F_E_ee plot.")
+        return
+
+    time = np.asarray(internal_wrench_log["time"], dtype=np.float64)
+    phase = np.asarray(internal_wrench_log["phase"], dtype=object)
+    F_E_ee_world = np.asarray(internal_wrench_log["F_E_ee_world"], dtype=np.float64)
+    component_names = ("Fx", "Fy", "Fz", "Mx", "My", "Mz")
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7), sharex=True)
+    for robot_id in range(2):
+        force_ax = axes[robot_id, 0]
+        torque_ax = axes[robot_id, 1]
+        for axis_id in range(3):
+            force_ax.plot(time, F_E_ee_world[:, robot_id, axis_id], label=component_names[axis_id])
+            torque_ax.plot(time, F_E_ee_world[:, robot_id, axis_id + 3], label=component_names[axis_id + 3])
+        force_ax.set_ylabel(f"robot {robot_id + 1}\nF_E force (N)")
+        torque_ax.set_ylabel(f"robot {robot_id + 1}\nF_E torque (N*m)")
+        force_ax.grid(True, alpha=0.3)
+        torque_ax.grid(True, alpha=0.3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes.ravel():
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    axes[0, 0].legend(loc="upper right")
+    axes[0, 1].legend(loc="upper right")
+    axes[1, 0].set_xlabel("time (s)")
+    axes[1, 1].set_xlabel("time (s)")
+    fig.suptitle("QP load distribution: expected EEF wrench F_E_ee_world")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved load-distribution F_E_ee plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_qs_object_parameter_log(internal_wrench_log, output_path=None, show=False):
+    if not internal_wrench_log["time"] or "object_mass_est" not in internal_wrench_log:
+        print("No quasi-static object parameter samples were recorded; skip m/r_c plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip quasi-static object parameter plot.")
+        return
+
+    time = np.asarray(internal_wrench_log["time"], dtype=np.float64)
+    phase = np.asarray(internal_wrench_log["phase"], dtype=object)
+    mass_est = np.asarray(internal_wrench_log["object_mass_est"], dtype=np.float64)
+    mass_true = np.asarray(internal_wrench_log["object_mass_true"], dtype=np.float64)
+    com_est = np.asarray(internal_wrench_log["object_com_from_ref_world_est"], dtype=np.float64)
+    com_true = np.asarray(internal_wrench_log["object_com_from_ref_world_true"], dtype=np.float64)
+    is_qs = np.asarray(internal_wrench_log.get("qs_is_quasi_static", []), dtype=bool)
+    updated = np.asarray(internal_wrench_log.get("qs_updated", []), dtype=bool)
+    window_cleared = np.asarray(internal_wrench_log.get("qs_window_cleared", []), dtype=bool)
+
+    fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
+    axes[0].plot(time, mass_est, label="m_est")
+    axes[0].plot(time, mass_true, "--", label="m_true")
+    axes[0].set_ylabel("mass (kg)")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend(loc="best", fontsize=8)
+
+    labels = ("r_c,x", "r_c,y", "r_c,z")
+    for axis_id, label in enumerate(labels):
+        axes[1].plot(time, com_est[:, axis_id], label=f"{label}_est")
+        axes[1].plot(time, com_true[:, axis_id], "--", label=f"{label}_true")
+    axes[1].set_ylabel("COM offset from ref (m)")
+    axes[1].set_xlabel("time (s)")
+    axes[1].grid(True, alpha=0.3)
+    axes[1].legend(loc="best", fontsize=8, ncol=3)
+
+    if is_qs.size == time.size and np.any(is_qs):
+        axes[0].scatter(time[is_qs], mass_est[is_qs], s=8, color="tab:green", alpha=0.35, label=None)
+        axes[1].scatter(time[is_qs], com_est[is_qs, 0], s=8, color="tab:green", alpha=0.35, label=None)
+    if updated.size == time.size and np.any(updated):
+        axes[0].scatter(time[updated], mass_est[updated], s=18, color="tab:red", marker="x", alpha=0.8, label=None)
+        axes[1].scatter(time[updated], com_est[updated, 0], s=18, color="tab:red", marker="x", alpha=0.8, label=None)
+    if window_cleared.size == time.size and np.any(window_cleared):
+        clear_events = window_cleared.copy()
+        clear_events[1:] &= ~window_cleared[:-1]
+        for clear_time in time[clear_events]:
+            for ax in axes:
+                ax.axvline(clear_time, color="tab:purple", alpha=0.35, linewidth=1.0)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes:
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    fig.suptitle("Quasi-static object parameter estimates: mass and COM offset")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved quasi-static object parameter plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_xir_estimation_log(xir_log, output_path=None, show=False):
+    if not xir_log["time"]:
+        print("No x_i,r estimate samples were recorded; skip x_i,r plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip x_i,r plot.")
+        return
+
+    time = np.asarray(xir_log["time"], dtype=np.float64)
+    phase = np.asarray(xir_log["phase"], dtype=object)
+    error = np.asarray(xir_log["xir_error_world"], dtype=np.float64)
+    pos_names = ("dx", "dy", "dz")
+    rot_names = ("rx", "ry", "rz")
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 7), sharex=True)
+    for robot_id in range(2):
+        pos_ax = axes[robot_id, 0]
+        rot_ax = axes[robot_id, 1]
+        for axis_id, name in enumerate(pos_names):
+            pos_ax.plot(time, error[:, robot_id, axis_id], label=name)
+        for axis_id, name in enumerate(rot_names):
+            rot_ax.plot(time, error[:, robot_id, axis_id + 3], label=name)
+        pos_ax.set_ylabel(f"robot {robot_id + 1}\npos err (m)")
+        rot_ax.set_ylabel(f"robot {robot_id + 1}\nrot err (rad)")
+        pos_ax.grid(True, alpha=0.3)
+        rot_ax.grid(True, alpha=0.3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes.ravel():
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    axes[0, 0].legend(loc="upper right")
+    axes[0, 1].legend(loc="upper right")
+    axes[1, 0].set_xlabel("time (s)")
+    axes[1, 1].set_xlabel("time (s)")
+    fig.suptitle("Paper-style x_i,r estimate error: x_i,r_hat - xr_real")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved x_i,r estimation error plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_xd_estimation_log(xd_log, output_path=None, show=False):
+    if not xd_log["time"]:
+        print("No x_i,d estimate samples were recorded; skip x_i,d plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip x_i,d plot.")
+        return
+
+    time = np.asarray(xd_log["time"], dtype=np.float64)
+    phase = np.asarray(xd_log["phase"], dtype=object)
+    pose_error = np.asarray(xd_log["xd_error_world"], dtype=np.float64)
+    twist_error = np.asarray(xd_log["dxd_error_world"], dtype=np.float64)
+    acc_error = np.asarray(xd_log["ddxd_error_world"], dtype=np.float64)
+
+    fig, axes = plt.subplots(3, 2, figsize=(14, 9), sharex=True)
+    for robot_id in range(2):
+        pose_ax = axes[0, robot_id]
+        twist_ax = axes[1, robot_id]
+        acc_ax = axes[2, robot_id]
+
+        pose_ax.plot(time, np.linalg.norm(pose_error[:, robot_id, :3], axis=1), label="pos norm")
+        pose_ax.plot(time, np.linalg.norm(pose_error[:, robot_id, 3:6], axis=1), label="rot norm")
+        twist_ax.plot(time, np.linalg.norm(twist_error[:, robot_id, :3], axis=1), label="linear norm")
+        twist_ax.plot(time, np.linalg.norm(twist_error[:, robot_id, 3:6], axis=1), label="angular norm")
+        acc_ax.plot(time, np.linalg.norm(acc_error[:, robot_id, :3], axis=1), label="linear acc norm")
+        acc_ax.plot(time, np.linalg.norm(acc_error[:, robot_id, 3:6], axis=1), label="angular acc norm")
+
+        pose_ax.set_ylabel(f"robot {robot_id + 1}\npose err")
+        twist_ax.set_ylabel(f"robot {robot_id + 1}\ntwist err")
+        acc_ax.set_ylabel(f"robot {robot_id + 1}\nacc err")
+        for ax in (pose_ax, twist_ax, acc_ax):
+            ax.grid(True, alpha=0.3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes.ravel():
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    for ax in axes.ravel():
+        ax.legend(loc="upper right")
+    axes[2, 0].set_xlabel("time (s)")
+    axes[2, 1].set_xlabel("time (s)")
+    fig.suptitle("Paper-style x_i,d third-order estimate errors")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved x_i,d third-order estimation error plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_mount_disturbance_log(mount_log, output_path=None, show=False):
+    if not mount_log["time"]:
+        print("No mount disturbance samples were recorded; skip mount disturbance plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip mount disturbance plot.")
+        return
+
+    time = np.asarray(mount_log["time"], dtype=np.float64)
+    target = np.asarray(mount_log["target_offset"], dtype=np.float64)
+    actual = np.asarray(mount_log["actual_offset"], dtype=np.float64)
+    error = np.asarray(mount_log["tracking_error"], dtype=np.float64)
+    trans_names = ("dx", "dy", "dz")
+    rot_names = ("roll", "pitch", "yaw")
+    robot_names = ("robot1", "robot2")
+
+    fig, axes = plt.subplots(3, 2, figsize=(14, 10), sharex=True)
+    for robot_id, robot_name in enumerate(robot_names):
+        trans_ax = axes[0, robot_id]
+        rot_ax = axes[1, robot_id]
+        err_ax = axes[2, robot_id]
+
+        for axis_id, name in enumerate(trans_names):
+            trans_ax.plot(time, target[:, robot_id, axis_id], "--", label=f"{name} target")
+            trans_ax.plot(time, actual[:, robot_id, axis_id], label=f"{name} actual")
+        trans_ax.set_title(f"{robot_name} mount translation disturbance")
+        trans_ax.set_ylabel("translation (m)")
+        trans_ax.grid(True, alpha=0.3)
+        trans_ax.legend(loc="best", fontsize=8)
+
+        for axis_id, name in enumerate(rot_names, start=3):
+            rot_ax.plot(time, target[:, robot_id, axis_id], "--", label=f"{name} target")
+            rot_ax.plot(time, actual[:, robot_id, axis_id], label=f"{name} actual")
+        rot_ax.set_title(f"{robot_name} mount rotation disturbance")
+        rot_ax.set_ylabel("rotation (rad)")
+        rot_ax.grid(True, alpha=0.3)
+        rot_ax.legend(loc="best", fontsize=8)
+
+        trans_err = np.linalg.norm(error[:, robot_id, :3], axis=1)
+        rot_err = np.linalg.norm(error[:, robot_id, 3:6], axis=1)
+        err_ax.plot(time, trans_err, label="translation error norm")
+        err_ax.plot(time, rot_err, label="rotation error norm")
+        err_ax.set_title(f"{robot_name} prescription tracking error")
+        err_ax.set_ylabel("error norm")
+        err_ax.set_xlabel("time (s)")
+        err_ax.grid(True, alpha=0.3)
+        err_ax.legend(loc="best", fontsize=8)
+
+    fig.suptitle("Prescribed mount position disturbance")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved mount disturbance plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def plot_object_tracking_log(object_tracking_log, output_path=None, show=False):
+    if not object_tracking_log["time"]:
+        print("No object tracking samples were recorded; skip object tracking plot.")
+        return
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        print("matplotlib is not installed; skip object tracking plot.")
+        return
+
+    time = np.asarray(object_tracking_log["time"], dtype=np.float64)
+    phase = np.asarray(object_tracking_log["phase"], dtype=object)
+    actual = np.asarray(object_tracking_log["object_position"], dtype=np.float64)
+    desired = np.asarray(object_tracking_log["desired_position"], dtype=np.float64)
+    error = np.asarray(object_tracking_log["position_error"], dtype=np.float64)
+    axis_names = ("x", "y", "z")
+
+    fig, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
+    for axis_id, axis_name in enumerate(axis_names):
+        ax = axes[axis_id]
+        ax.plot(time, actual[:, axis_id], label=f"{axis_name} actual")
+        ax.plot(time, desired[:, axis_id], "--", label=f"{axis_name} desired")
+        ax.set_ylabel(f"{axis_name} (m)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(loc="best", fontsize=8)
+
+    error_ax = axes[3]
+    for axis_id, axis_name in enumerate(axis_names):
+        error_ax.plot(time, error[:, axis_id], label=f"{axis_name} error")
+    error_ax.set_ylabel("error (m)")
+    error_ax.grid(True, alpha=0.3)
+    error_ax.legend(loc="best", fontsize=8, ncol=3)
+
+    for phase_name in dict.fromkeys(phase):
+        indices = np.flatnonzero(phase == phase_name)
+        if indices.size == 0:
+            continue
+        phase_time = time[indices[0]]
+        for ax in axes:
+            ax.axvline(phase_time, color="k", alpha=0.12, linewidth=0.8)
+            ax.text(phase_time, 0.98, str(phase_name), transform=ax.get_xaxis_transform(), rotation=90, va="top", fontsize=7)
+
+    axes[-1].set_xlabel("time (s)")
+    fig.suptitle("Object position tracking: actual, desired, and error")
+    fig.tight_layout()
+
+    if output_path:
+        output_file = Path(output_path)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_file, dpi=160)
+        print(f"Saved object tracking plot to {output_file}")
+    if show:
+        plt.show()
+    else:
+        plt.close(fig)
+
+
+def format_tracking_info(info, env, desired_poses):
+    arm_info = info["control"]["modules"]["arm"]
+    if arm_info.get("mode") != "eef_torque":
+        return ""
+    pose_err = np.vstack([
+        pose_delta_6d(desired_poses[robot_id], env.eef_pose[robot_id])
+        for robot_id in range(2)
+    ])
+    smc_surface = []
+    wrench_cmd = []
+    torque = []
+    for robot_id in range(2):
+        tracking = arm_info["robots"][f"robot_{robot_id + 1}"]["arm_tracking_state"]
+        smc_surface.append(np.linalg.norm(tracking.get("sliding_surface", np.zeros(6))))
+        wrench_cmd.append(np.linalg.norm(tracking.get("wrench_cmd", np.zeros(6))))
+        torque.append(np.linalg.norm(tracking.get("torque", np.zeros(6))))
+    return (
+        f"eef_err_norm={np.linalg.norm(pose_err, axis=1)} "
+        f"eef_pos_err={pose_err[:, :3]} "
+        f"smc_surface_norm={np.asarray(smc_surface)} "
+        f"smc_wrench_cmd_norm={np.asarray(wrench_cmd)} "
+        f"arm_torque_norm={np.asarray(torque)} "
+    )
+
+
+def print_status(global_step, phase_name, phase_step, info, env, desired_poses, extra=""):
+    print(
+        f"step={global_step:05d} "
+        f"phase={phase_name} "
+        f"phase_step={phase_step:05d} "
+        f"time={info['time']:.3f} "
+        f"ncon={info['ncon']} "
+        f"grasp_weld_active={env.grasp_weld_active} "
+        f"object_xyz={env.object_pose[:3]} "
+        f"eef_xyz={env.eef_pose[:, :3]} "
+        f"gripper_qpos={env.gripper_qpos} "
+        f"{format_tracking_info(info, env, desired_poses)}"
+        f"{extra}\n"
+    )
+
+
+def print_joint_status(global_step, phase_name, phase_step, info, env, target_poses=None, extra=""):
+    grasp_err_text = ""
+    if target_poses is not None:
+        pose_err = np.vstack([
+            pose_delta_6d(target_poses[robot_id], env.eef_pose[robot_id])
+            for robot_id in range(2)
+        ])
+        grasp_err_text = (
+            f"eef_err_norm={np.linalg.norm(pose_err, axis=1)} "
+            f"eef_pos_err={pose_err[:, :3]} "
+        )
+    print(
+        f"step={global_step:05d} "
+        f"phase={phase_name} "
+        f"phase_step={phase_step:05d} "
+        f"time={info['time']:.3f} "
+        f"ncon={info['ncon']} "
+        f"grasp_weld_active={env.grasp_weld_active} "
+        f"object_xyz={env.object_pose[:3]} "
+        f"eef_xyz={env.eef_pose[:, :3]} "
+        f"gripper_qpos={env.gripper_qpos} "
+        f"{grasp_err_text}"
+        f"{extra}\n"
+    )
+
+
+def make_smc_arm_command(env, args, desired_eef_pose, desired_eef_twist, desired_eef_acc):
+    """Return an eef_torque arm command for SMC.
+
+    ``xd`` mode sends the desired EEF trajectory directly to SMC.  ``xc`` mode
+    first runs each robot's desired EEF trajectory through the internal-force
+    impedance layer, then sends the modified reference to SMC.
+    """
+    desired_eef_pose = np.asarray(desired_eef_pose, dtype=np.float64).reshape(2, 7)
+    desired_eef_twist = np.asarray(desired_eef_twist, dtype=np.float64).reshape(2, 6)
+    desired_eef_acc = np.asarray(desired_eef_acc, dtype=np.float64).reshape(2, 6)
+    weld_closed = has_closed_grasp_weld(env)
+    effective_reference_mode = args.smc_reference_mode if weld_closed else "xd"
+
+    reference_info = {
+        "mode": effective_reference_mode,
+        "requested_mode": args.smc_reference_mode,
+        "weld_closed": weld_closed,
+        "desired_eef_pose": desired_eef_pose.copy(),
+        "smc_pose": desired_eef_pose.copy(),
+        "smc_twist": desired_eef_twist.copy(),
+        "smc_acc": desired_eef_acc.copy(),
+        "internal_wrench": np.full((2, 6), np.nan, dtype=np.float64),
+        "raw_internal_wrench": np.full((2, 6), np.nan, dtype=np.float64),
+        "xd_to_xc_norm": np.zeros(2, dtype=np.float64),
+        "xd_to_xc_pos_norm": np.zeros(2, dtype=np.float64),
+        "xd_to_xc_rot_norm": np.zeros(2, dtype=np.float64),
+        "impedance_state": None,
+        "internal_wrench_filter_state": None,
+    }
+
+    if effective_reference_mode == "xc":
+        desired_internal_wrench = coerce_robot_6d_param(args.desired_internal_wrench, "desired_internal_wrench")
+        # InternalForceImpedanceController integrates world-frame pose/twist.
+        raw_internal_wrench = env.active_internal_wrench_ee_world
+        internal_wrench = env.filter_internal_wrench_for_impedance(raw_internal_wrench)
+        x_c_poses = []
+        dx_c_values = []
+        ddx_c_values = []
+        impedance_states = []
+        for robot_id, impedance_controller in enumerate(env.internal_force_impedance_controllers):
+            x_c_pose = impedance_controller.update(
+                x_ed_pose=desired_eef_pose[robot_id],
+                internal_wrench=internal_wrench[robot_id],
+                desired_internal_wrench=None if desired_internal_wrench is None else desired_internal_wrench[robot_id],
+                dx_ed=desired_eef_twist[robot_id],
+                ddx_ed=desired_eef_acc[robot_id],
+            )
+            x_c_poses.append(x_c_pose)
+            dx_c_values.append(impedance_controller.dx_c.copy())
+            ddx_c_values.append(impedance_controller.ddx_c.copy())
+            impedance_states.append(impedance_controller.state())
+
+        reference_info["smc_pose"] = np.vstack(x_c_poses)
+        reference_info["smc_twist"] = np.vstack(dx_c_values)
+        reference_info["smc_acc"] = np.vstack(ddx_c_values)
+        reference_info["internal_wrench"] = internal_wrench.copy()
+        reference_info["raw_internal_wrench"] = raw_internal_wrench.copy()
+        reference_info["internal_wrench_filter_state"] = env.internal_wrench_filter_state
+        xd_to_xc_delta = np.vstack([
+            pose_delta_6d(reference_info["smc_pose"][robot_id], desired_eef_pose[robot_id])
+            for robot_id in range(2)
+        ])
+        reference_info["xd_to_xc_pos_norm"] = np.linalg.norm(xd_to_xc_delta[:, :3], axis=1)
+        reference_info["xd_to_xc_rot_norm"] = np.linalg.norm(xd_to_xc_delta[:, 3:6], axis=1)
+        reference_info["xd_to_xc_norm"] = reference_info["xd_to_xc_pos_norm"].copy()
+        reference_info["impedance_state"] = impedance_states
+
+    arm_command = {
+        "mode": "eef_torque",
+        "desired_eef_pose": reference_info["smc_pose"],
+        "desired_eef_twist": reference_info["smc_twist"],
+        "desired_eef_acc": reference_info["smc_acc"],
+    }
+    return arm_command, reference_info
+
+
+def run_eef_phase(
+    env,
+    args,
+    phase_name,
+    steps,
+    start_poses,
+    target_poses,
+    gripper_target,
+    base_target,
+    global_step,
+    wrench_log=None,
+    internal_wrench_log=None,
+    object_tracking_log=None,
+    xir_log=None,
+    xd_log=None,
+    desired_object_start_pose=None,
+    desired_object_target_pose=None,
+):
+    if steps <= 0:
+        return global_step, target_poses.copy(), None
+    last_info = None
+    for phase_step in range(steps):
+        poses, twists, accs = smooth_pose_trajectory(
+            start_poses,
+            target_poses,
+            phase_step,
+            steps,
+            env.timestep_control,
+        )
+        desired_object_pose = desired_object_twist = desired_object_acc = None
+        if desired_object_start_pose is not None and desired_object_target_pose is not None:
+            object_poses, object_twists, object_accs = smooth_pose_trajectory(
+                np.asarray(desired_object_start_pose, dtype=np.float64).reshape(1, 7),
+                np.asarray(desired_object_target_pose, dtype=np.float64).reshape(1, 7),
+                phase_step,
+                steps,
+                env.timestep_control,
+            )
+            desired_object_pose = object_poses[0]
+            desired_object_twist = object_twists[0]
+            desired_object_acc = object_accs[0]
+        xd_updated_before_step = False
+        command_poses, command_twists, command_accs = poses, twists, accs
+        if args.use_observer_estimates_for_control and desired_object_pose is not None:
+            env.update_xd_observer(desired_object_pose, desired_object_twist, desired_object_acc)
+            xd_updated_before_step = True
+            command_poses, command_twists, command_accs = eef_targets_from_estimated_object_trajectory(
+                env,
+                desired_object_pose,
+                poses,
+            )
+        arm_command, reference_info = make_smc_arm_command(
+            env,
+            args,
+            command_poses,
+            command_twists,
+            command_accs,
+        )
+
+        info = env.step({
+            "base": {"mode": "position", "target": base_target},
+            "arm": arm_command,
+            "gripper": {"mode": "position", "target": gripper_target},
+        })
+        last_info = info
+        append_wrench_samples(
+            wrench_log,
+            internal_wrench_log,
+            phase_name,
+            phase_step,
+            info,
+            env,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_pose=desired_object_pose,
+            desired_object_twist=desired_object_twist,
+            desired_object_acc=desired_object_acc,
+            update_xd_observer=not xd_updated_before_step,
+            use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+            compute_internal_wrench=has_closed_grasp_weld(env),
+        )
+        if phase_step < args.verbose_steps or global_step % args.print_interval == 0 or phase_step == steps - 1:
+            extra = f"smc_reference={reference_info['mode']} requested_smc_reference={reference_info['requested_mode']} "
+            if args.use_observer_estimates_for_control:
+                extra += f"control_source=estimated_xid eef_est_cmd_err={np.linalg.norm(command_poses[:, :3] - poses[:, :3], axis=1)} "
+            if reference_info["mode"] == "xc":
+                extra += (
+                    f"xd_to_xc_pos_norm={reference_info['xd_to_xc_pos_norm']} "
+                    f"xd_to_xc_rot_norm={reference_info['xd_to_xc_rot_norm']} "
+                )
+            elif reference_info["requested_mode"] == "xc":
+                extra += "xc_disabled_until_weld=True "
+            print_status(global_step, phase_name, phase_step, info, env, reference_info["smc_pose"], extra=extra)
+        global_step += 1
+    return global_step, target_poses.copy(), last_info
+
+
+def run_object_circle_phase(
+    env,
+    args,
+    phase_name,
+    start_eef_poses,
+    gripper_target,
+    base_target,
+    global_step,
+    wrench_log=None,
+    internal_wrench_log=None,
+    object_tracking_log=None,
+    xir_log=None,
+    xd_log=None,
+):
+    if args.step7_steps <= 0:
+        return global_step, start_eef_poses.copy(), None, env.object_pose.copy()
+
+    object_center_xyz = env.object_pose[:3].copy()
+    object_center_pose = env.object_pose.copy()
+    start_eef_poses = np.asarray(start_eef_poses, dtype=np.float64).reshape(2, 7).copy()
+    omega = 2.0 * np.pi / args.step7_circle_period
+    last_info = None
+
+    print(f"Step 7 object circle center xyz: {object_center_xyz}")
+    print(f"Step 7 circle radius/period: {args.step7_circle_radius}/{args.step7_circle_period}")
+
+    for phase_step in range(args.step7_steps):
+        circle_time = phase_step * env.timestep_control
+        circle_phase = omega * circle_time
+
+        offset = np.array([
+            0.0,
+            args.step7_circle_radius * np.sin(circle_phase),
+            args.step7_circle_radius * (1.0 - np.cos(circle_phase)),
+        ], dtype=np.float64)
+        offset_vel = np.array([
+            0.0,
+            args.step7_circle_radius * omega * np.cos(circle_phase),
+            args.step7_circle_radius * omega * np.sin(circle_phase),
+        ], dtype=np.float64)
+        offset_acc = np.array([
+            0.0,
+            -args.step7_circle_radius * omega * omega * np.sin(circle_phase),
+            args.step7_circle_radius * omega * omega * np.cos(circle_phase),
+        ], dtype=np.float64)
+
+        poses = start_eef_poses.copy()
+        poses[:, :3] = start_eef_poses[:, :3] + offset
+        twists = np.zeros((2, 6), dtype=np.float64)
+        accs = np.zeros((2, 6), dtype=np.float64)
+        twists[:, :3] = offset_vel
+        accs[:, :3] = offset_acc
+        object_target_xyz = object_center_xyz + offset
+        desired_object_pose = object_center_pose.copy()
+        desired_object_pose[:3] = object_target_xyz
+        desired_object_twist = np.zeros(6, dtype=np.float64)
+        desired_object_acc = np.zeros(6, dtype=np.float64)
+        desired_object_twist[:3] = offset_vel
+        desired_object_acc[:3] = offset_acc
+        xd_updated_before_step = False
+        command_poses, command_twists, command_accs = poses, twists, accs
+        if args.use_observer_estimates_for_control:
+            env.update_xd_observer(desired_object_pose, desired_object_twist, desired_object_acc)
+            xd_updated_before_step = True
+            command_poses, command_twists, command_accs = eef_targets_from_estimated_object_trajectory(
+                env,
+                desired_object_pose,
+                poses,
+            )
+
+        arm_command, reference_info = make_smc_arm_command(
+            env,
+            args,
+            command_poses,
+            command_twists,
+            command_accs,
+        )
+
+        info = env.step({
+            "base": {"mode": "position", "target": base_target},
+            "arm": arm_command,
+            "gripper": {"mode": "position", "target": gripper_target},
+        })
+        last_info = info
+        append_wrench_samples(
+            wrench_log,
+            internal_wrench_log,
+            phase_name,
+            phase_step,
+            info,
+            env,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_pose=desired_object_pose,
+            desired_object_twist=desired_object_twist,
+            desired_object_acc=desired_object_acc,
+            update_xd_observer=not xd_updated_before_step,
+            use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+            compute_internal_wrench=has_closed_grasp_weld(env),
+        )
+
+        if phase_step < args.verbose_steps or global_step % args.print_interval == 0 or phase_step == args.step7_steps - 1:
+            object_error = env.object_pose[:3] - object_target_xyz
+            print_status(
+                global_step,
+                phase_name,
+                phase_step,
+                info,
+                env,
+                reference_info["smc_pose"],
+                extra=(
+                    f"object_target_xyz={object_target_xyz} "
+                    f"object_circle_error={object_error} "
+                    f"object_circle_error_norm={np.linalg.norm(object_error)} "
+                    f"control_source={'estimated_xid' if args.use_observer_estimates_for_control else 'true_trajectory'} "
+                    f"smc_reference={reference_info['mode']} requested_smc_reference={reference_info['requested_mode']} "
+                    f"xd_to_xc_pos_norm={reference_info['xd_to_xc_pos_norm']} "
+                    f"xd_to_xc_rot_norm={reference_info['xd_to_xc_rot_norm']} "
+                    f"xc_disabled_until_weld={reference_info['requested_mode'] == 'xc' and reference_info['mode'] != 'xc'} "
+                ),
+            )
+        global_step += 1
+
+    return global_step, poses.copy(), last_info, desired_object_pose.copy()
+
+
+def main():
+    args = parse_args()
+    config = build_env_config(args)
+    rng = np.random.default_rng(args.seed)
+    env = PiBotEnv(
+        show_mode="show" if args.show else "no_show",
+        timestep_control=args.dt,
+        config=config,
+        xml_path=args.xml_path,
+        terrain_collision_mode=args.terrain_collision_mode,
+    )
+    try:
+        reset_options = {}
+        if args.object_qpos is not None:
+            reset_options["object_qpos"] = args.object_qpos
+        env.reset(seed=args.seed, options=reset_options)
+        env.set_grasp_welds(False)
+
+        site_names = (args.grasp_site_1, args.grasp_site_2)
+        action = env.initial_action.copy()
+        base_target = np.vstack([action[0:3], action[10:13]])
+        gripper_open = env.gripper_qpos.copy()
+        gripper_closed = np.array([args.gripper_close_qpos, args.gripper_close_qpos], dtype=np.float64)
+        wrench_log = {"time": [], "phase": [], "phase_step": [], "wrench_world": []}
+        internal_wrench_log = {
+            "time": [],
+            "phase": [],
+            "phase_step": [],
+            "internal_wrench_world": [],
+            "internal_wrench_ee_local": [],
+            "F_E_ee_world": [],
+            "F_E_ee_local": [],
+            "F_E_ref_world": [],
+            "load_distribution_success": [],
+            "load_distribution_balance_error": [],
+            "load_distribution_bounds_violation": [],
+            "object_mass_est": [],
+            "object_mass_true": [],
+            "object_com_from_ref_world_est": [],
+            "object_com_from_ref_world_true": [],
+            "qs_is_quasi_static": [],
+            "qs_updated": [],
+            "qs_window_size": [],
+            "qs_window_cleared": [],
+            "qs_wrench_lpf": [],
+            "internal_wrench_lpf_ee_world": [],
+            "internal_wrench_lpf_alpha": [],
+            "grasp_matrix_source": [],
+        }
+        xir_log = {"time": [], "phase": [], "phase_step": [], "xr_real": [], "xir_hat": [], "xir_error_world": []}
+        xd_log = {
+            "time": [],
+            "phase": [],
+            "phase_step": [],
+            "xd_true_pose": [],
+            "dxd_true": [],
+            "ddxd_true": [],
+            "xd_hat": [],
+            "dxd_hat": [],
+            "ddxd_hat": [],
+            "xd_error_world": [],
+            "dxd_error_world": [],
+            "ddxd_error_world": [],
+        }
+        mount_disturbance_log = {"time": [], "step": [], "target_offset": [], "actual_offset": [], "tracking_error": []}
+        object_tracking_log = {
+            "time": [],
+            "phase": [],
+            "phase_step": [],
+            "object_position": [],
+            "desired_position": [],
+            "position_error": [],
+            "pose_error_6d": [],
+        }
+
+        print("Action dimension:", env.num_actions)
+        print("Action names:")
+        for i, name in enumerate(env.joint_names):
+            print(f"  {i:02d}: {name}")
+        print("Initial object pose [x y z qw qx qy qz]:", env.object_pose)
+        print(
+            "Timing: "
+            f"control_dt={env.timestep_control}, "
+            f"physics_timestep={env._timestep}, "
+            f"micro_steps={env.num_micro_steps}, "
+            f"render_period={args.render_period}, "
+            f"render_every_steps={env.render_every_steps}"
+        )
+        print(
+            "Task schedule: "
+            f"hold={args.hold_steps}, align={args.align_steps}, close={args.close_steps}, "
+            f"weld_hold={args.weld_hold_steps}, lift={args.lift_steps}, "
+            f"final_hold={args.final_hold_steps}, step7={args.step7_steps}, "
+            f"disturbance={args.disturbance_steps}, "
+            f"post_disturbance_hold={args.post_disturbance_hold_steps}"
+        )
+        print("Step controllers:")
+        print(f"  Step 1: {DEFAULT_STEP1_CONTROLLER}")
+        print(f"  Step 2: {DEFAULT_STEP2_CONTROLLER}")
+        print(f"  Step 3: {DEFAULT_STEP3_CONTROLLER}")
+        print(f"  Step 4: {DEFAULT_STEP4_CONTROLLER}")
+        print(f"  Step 5: {DEFAULT_STEP5_CONTROLLER}")
+        print(f"  Step 6: {DEFAULT_STEP6_CONTROLLER}")
+        print(f"  Step 7: {DEFAULT_STEP7_CONTROLLER}")
+        print(f"  Step 8: {DEFAULT_STEP8_CONTROLLER}")
+        print(f"  Step 9: {DEFAULT_STEP9_CONTROLLER}")
+        print(f"Grasp target sites: {site_names}")
+        print(f"SMC Kp: {args.smc_task_kp}")
+        print(f"SMC Lambda: {args.smc_lambda}")
+        print(f"SMC Ks: {args.smc_gain}")
+        print(f"SMC boundary layer: {args.smc_boundary_layer}")
+        print(f"Internal force impedance mass: {args.internal_force_impedance_mass}")
+        print(f"Internal force impedance stiffness: {args.internal_force_impedance_stiffness}")
+        print(f"Internal force impedance damping: {args.internal_force_impedance_damping}")
+        print(f"Desired internal wrench: {args.desired_internal_wrench}")
+        print(f"Internal wrench LPF cutoff: {args.internal_wrench_lpf_cutoff_hz} Hz")
+        print(f"QP load distribution alpha_f/alpha_tau: {args.load_distribution_alpha_f}/{args.load_distribution_alpha_tau}")
+        print(f"QP F_EE_SAFE_LIMITS: {args.f_ee_safe_limits}")
+        print(f"Internal force acceleration limit: {args.internal_force_acceleration_limit}")
+        print(f"Internal force velocity limit: {args.internal_force_velocity_limit}")
+        print(f"Internal force coupling gain: {args.internal_force_coupling_gain}")
+        print(f"x_i,r observer enabled: {args.xir_observer_enabled}")
+        print(f"x_i,r observer gain mode: {args.xir_observer_gain_mode}")
+        print(f"x_i,r observer sign gain: {args.xir_observer_k_sign}")
+        print(f"x_i,r observer linear gain: {args.xir_observer_k_linear}")
+        print(f"x_i,r observer k3 initial/adaptation/min/max: {args.xir_observer_k3_initial}/{args.xir_observer_k3_adaptation_gain}/{args.xir_observer_k3_min}/{args.xir_observer_k3_max}")
+        print(f"x_i,r observer initial error: {args.xir_observer_initial_error}")
+        print(f"x_i,d observer enabled: {args.xd_observer_enabled}")
+        print(f"x_i,d observer gain mode: {args.xd_observer_gain_mode}")
+        print(f"x_i,d observer kx/kv/ka gain: {args.xd_observer_kx_gain}/{args.xd_observer_kv_gain}/{args.xd_observer_ka_gain}")
+        print(f"x_i,d observer kx/kv/ka adaptation gain: {args.xd_observer_kx_adaptation_gain}/{args.xd_observer_kv_adaptation_gain}/{args.xd_observer_ka_adaptation_gain}")
+        print(f"x_i,d observer gain min/max: {args.xd_observer_gain_min}/{args.xd_observer_gain_max}")
+        print(f"x_i,d observer alpha/beta/gamma: {args.xd_observer_alpha}/{args.xd_observer_beta}/{args.xd_observer_gamma}")
+        print(f"x_i,d observer initial pose error: {args.xd_observer_initial_pose_error}")
+        print(f"x_i,d observer initial twist error: {args.xd_observer_initial_twist_error}")
+        print(f"x_i,d observer initial acc error: {args.xd_observer_initial_acc_error}")
+        print(f"QS object parameter estimation enabled: {args.qs_object_parameter_estimation_enabled}")
+        print(
+            "QS thresholds: "
+            f"vel={args.qs_vel_thresh}, acc={args.qs_acc_thresh}, "
+            f"omega={args.qs_omega_thresh}, wrench_rate={args.qs_wrench_rate_thresh}"
+        )
+        print(
+            "QS estimator: "
+            f"lpf_alpha={args.qs_wrench_lpf_alpha}, window={args.qs_estimation_window_size}, "
+            f"clear_on_nonstatic={args.qs_clear_window_on_nonstatic}, "
+            f"mass_range=[{args.mass_min}, {args.mass_max}], "
+            f"com_range={args.com_min}->{args.com_max}, default_com_z={args.default_com_z_from_ref}"
+        )
+        print(f"Observer estimates for control: {args.use_observer_estimates_for_control}")
+        print(f"Estimated object parameters for load distribution: {args.use_estimated_object_parameters_for_load_distribution}")
+        print(f"SMC reference mode: {args.smc_reference_mode} ({'direct x_d tracking' if args.smc_reference_mode == 'xd' else 'internal-force impedance x_c tracking'})")
+        print(f"Grasp matrix source for control/FI: {'estimated_xir' if args.use_observer_estimates_for_control else 'true_xr'}")
+        print("Control flow: IK/joint approach and gripper closure, then SMC after grasp weld.")
+        print(f"Max arm joint speed during approach: {args.max_arm_joint_speed} rad/s")
+        print(f"IK replan interval during approach: {args.ik_replan_interval} control steps")
+        print(f"Step 7 object YOZ circle radius/period: {args.step7_circle_radius}/{args.step7_circle_period}")
+        print(f"Dual EEF wrench plot path: {args.wrench_plot_path}")
+        print(f"Load-allocation residual internal wrench plot path: {args.internal_wrench_plot_path}")
+        print(f"QP load distribution F_E_ee plot path: {args.load_distribution_plot_path}")
+        print(f"QS object parameter plot path: {args.qs_object_parameter_plot_path}")
+        print(f"x_i,r estimation plot path: {args.xir_estimation_plot_path}")
+        print(f"x_i,d estimation plot path: {args.xd_estimation_plot_path}")
+        print(f"Object tracking plot path: {args.object_tracking_plot_path}")
+        print(f"Step 8 mount disturbance mode: {args.disturbance_mode}")
+        print(f"Mount position disturbance limits: {args.mount_position_limits}")
+        print(f"Sine position disturbance amplitude: {args.sine_disturbance_amplitude}")
+        print(f"Sine disturbance frequency: {args.sine_disturbance_frequency} Hz")
+        print(f"Sine disturbance phase: {args.sine_disturbance_phase} rad")
+        print(f"White-noise position disturbance mean: {args.white_noise_disturbance_mean}")
+        print(f"White-noise position disturbance std: {args.white_noise_disturbance_std}")
+        print(f"Mount disturbance plot path: {args.mount_disturbance_plot_path}")
+
+        global_step = 0
+        current_object_target_pose = env.xr_real.copy()
+        env.reset_xd_observer(current_object_target_pose, np.zeros(6), np.zeros(6))
+
+        # Step 1: 保持初始关节目标不动
+        phase_name = "joint_hold"
+        for hold_step in range(args.hold_steps):
+            info = env.step({
+                "base": {"mode": "position", "target": base_target},
+                "arm": {"mode": "joint", "target": np.vstack([action[3:9], action[13:19]])},
+                "gripper": {"mode": "position", "target": gripper_open},
+            })
+            append_wrench_samples(
+                wrench_log,
+                internal_wrench_log,
+                phase_name,
+                hold_step,
+                info,
+                env,
+                xir_log=xir_log,
+                xd_log=xd_log,
+                desired_object_pose=current_object_target_pose,
+                use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+                compute_internal_wrench=has_closed_grasp_weld(env),
+            )
+            if hold_step < args.verbose_steps or global_step % args.print_interval == 0 or hold_step == args.hold_steps - 1:
+                print_joint_status(global_step, phase_name, hold_step, info, env)
+            global_step += 1
+
+        # Step 2: 通过IK和关节限速轨迹对齐两个物体抓持点
+        phase_name = "ik_align_grasp_sites"
+        target_action = action.copy()
+        arm_joint_trajectory = []
+        trajectory_index = 0
+        last_planned_waypoints = 0
+        target_poses = env.site_poses(site_names)
+        for align_step in range(args.align_steps):
+            if align_step == 0 or align_step % args.ik_replan_interval == 0:
+                target_poses = env.site_poses(site_names)
+                q_seeds = np.vstack([action[3:9], action[13:19]])
+                target_action = env.compute_eef_pose_action(target_poses, q_seeds=q_seeds)
+                arm_joint_trajectory = make_arm_joint_trajectory(
+                    action,
+                    target_action,
+                    args.max_arm_joint_speed,
+                    env.timestep_control,
+                )
+                trajectory_index = 0
+                last_planned_waypoints = len(arm_joint_trajectory)
+
+            if trajectory_index < len(arm_joint_trajectory):
+                action = arm_joint_trajectory[trajectory_index].copy()
+                trajectory_index += 1
+            else:
+                action = target_action.copy()
+
+            info = env.step({
+                "base": {"mode": "position", "target": base_target},
+                "arm": {"mode": "joint", "target": np.vstack([action[3:9], action[13:19]])},
+                "gripper": {"mode": "position", "target": gripper_open},
+            })
+            append_wrench_samples(
+                wrench_log,
+                internal_wrench_log,
+                phase_name,
+                align_step,
+                info,
+                env,
+                xir_log=xir_log,
+                xd_log=xd_log,
+                desired_object_pose=current_object_target_pose,
+                use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+                compute_internal_wrench=has_closed_grasp_weld(env),
+            )
+            if align_step < args.verbose_steps or global_step % args.print_interval == 0 or align_step == args.align_steps - 1:
+                print_joint_status(
+                    global_step,
+                    phase_name,
+                    align_step,
+                    info,
+                    env,
+                    target_poses=target_poses,
+                    extra=(
+                        f"trajectory_index={trajectory_index}/{last_planned_waypoints} "
+                        f"arm_target={np.vstack([action[3:9], action[13:19]])} "
+                    ),
+                )
+            global_step += 1
+
+        # Step 3: 保持机械臂关节目标不动并闭合两个夹爪
+        phase_name = "joint_close_grippers"
+        action[9] = args.gripper_close_qpos
+        action[19] = args.gripper_close_qpos
+        for close_step in range(args.close_steps):
+            info = env.step({
+                "base": {"mode": "position", "target": base_target},
+                "arm": {"mode": "joint", "target": np.vstack([action[3:9], action[13:19]])},
+                "gripper": {"mode": "position", "target": gripper_closed},
+            })
+            append_wrench_samples(
+                wrench_log,
+                internal_wrench_log,
+                phase_name,
+                close_step,
+                info,
+                env,
+                xir_log=xir_log,
+                xd_log=xd_log,
+                desired_object_pose=current_object_target_pose,
+                use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+                compute_internal_wrench=has_closed_grasp_weld(env),
+            )
+            if close_step < args.verbose_steps or global_step % args.print_interval == 0 or close_step == args.close_steps - 1:
+                print_joint_status(global_step, phase_name, close_step, info, env, target_poses=target_poses)
+            global_step += 1
+
+        if args.enable_grasp_weld:
+            env.set_grasp_welds(True)
+
+        # Step 4: 启用weld后切换到SMC，保持抓取状态
+        env.impedance_arm_torque_controllers = make_smc_arm_controllers(env, args)
+        env.reset_internal_force_control()
+        current_object_target_pose = env.xr_real.copy()
+        weld_hold_start = env.eef_pose.copy()
+        global_step, current_targets, _ = run_eef_phase(
+            env, args, "smc_weld_hold", args.weld_hold_steps,
+            weld_hold_start, weld_hold_start.copy(), gripper_closed, base_target, global_step,
+            wrench_log=wrench_log,
+            internal_wrench_log=internal_wrench_log,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_start_pose=current_object_target_pose,
+            desired_object_target_pose=current_object_target_pose.copy(),
+        )
+
+        # Step 5: 双臂末端一起向上抬升
+        lift_start = current_targets.copy()
+        lift_target = lift_start.copy()
+        lift_target[:, 2] += args.lift_height
+        object_lift_start = current_object_target_pose.copy()
+        object_lift_target = object_lift_start.copy()
+        object_lift_target[2] += args.lift_height
+        global_step, current_targets, _ = run_eef_phase(
+            env, args, "smc_lift_object", args.lift_steps,
+            lift_start, lift_target, gripper_closed, base_target, global_step,
+            wrench_log=wrench_log,
+            internal_wrench_log=internal_wrench_log,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_start_pose=object_lift_start,
+            desired_object_target_pose=object_lift_target,
+        )
+        current_object_target_pose = object_lift_target.copy()
+
+        # Step 6: 抬升后保持
+        final_hold_start = current_targets.copy()
+        global_step, current_targets, _ = run_eef_phase(
+            env, args, "smc_final_hold", args.final_hold_steps,
+            final_hold_start, final_hold_start.copy(), gripper_closed, base_target, global_step,
+            wrench_log=wrench_log,
+            internal_wrench_log=internal_wrench_log,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_start_pose=current_object_target_pose,
+            desired_object_target_pose=current_object_target_pose.copy(),
+        )
+
+        # Step 7: 物体目标在世界YOZ平面走圆轨迹，双末端跟随对应抓取点轨迹
+        global_step, current_targets, _, current_object_target_pose = run_object_circle_phase(
+            env,
+            args,
+            "smc_object_yoz_circle",
+            current_targets.copy(),
+            gripper_closed,
+            base_target,
+            global_step,
+            wrench_log=wrench_log,
+            internal_wrench_log=internal_wrench_log,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+        )
+
+        # Step 8: 保持当前双末端世界系目标不变，同时给两个安装座加位置扰动
+        phase_name = "smc_hold_with_mount_position_disturbance"
+        env.set_mount_disturbance(np.zeros((2, 6), dtype=np.float64))
+        nominal_mount_qpos = env.mount_qpos.copy()
+        disturbance_targets = current_targets.copy()
+        for disturbance_step in range(args.disturbance_steps):
+            mount_position_offset = make_mount_position_offset(args, disturbance_step, rng)
+            env.set_mount_qpos(nominal_mount_qpos + mount_position_offset, prescribe=True)
+            poses = disturbance_targets.copy()
+            twists = np.zeros((2, 6), dtype=np.float64)
+            accs = np.zeros((2, 6), dtype=np.float64)
+            # Step 8 的物体期望位姿固定为进入扰动阶段前的目标，不跟随扰动后的真实物体位姿。
+            desired_object_pose = current_object_target_pose.copy()
+            desired_object_twist = np.zeros(6, dtype=np.float64)
+            desired_object_acc = np.zeros(6, dtype=np.float64)
+            xd_updated_before_step = False
+            command_poses, command_twists, command_accs = poses, twists, accs
+            if args.use_observer_estimates_for_control:
+                env.update_xd_observer(desired_object_pose, desired_object_twist, desired_object_acc)
+                xd_updated_before_step = True
+                command_poses, command_twists, command_accs = eef_targets_from_estimated_object_trajectory(
+                    env,
+                    desired_object_pose,
+                    poses,
+                )
+            arm_command, reference_info = make_smc_arm_command(
+                env,
+                args,
+                command_poses,
+                command_twists,
+                command_accs,
+            )
+
+            info = env.step({
+                "base": {"mode": "position", "target": base_target},
+                "arm": arm_command,
+                "gripper": {"mode": "position", "target": gripper_closed},
+            })
+            append_wrench_samples(
+                wrench_log,
+                internal_wrench_log,
+                phase_name,
+                disturbance_step,
+                info,
+                env,
+                object_tracking_log=object_tracking_log,
+                xir_log=xir_log,
+                xd_log=xd_log,
+                desired_object_pose=desired_object_pose,
+                desired_object_twist=desired_object_twist,
+                desired_object_acc=desired_object_acc,
+                update_xd_observer=not xd_updated_before_step,
+                use_estimated_grasp_matrix=args.use_observer_estimates_for_control,
+                compute_internal_wrench=has_closed_grasp_weld(env),
+            )
+            append_mount_disturbance_sample(
+                mount_disturbance_log,
+                disturbance_step,
+                info,
+                env,
+                nominal_mount_qpos,
+                mount_position_offset,
+            )
+            if disturbance_step < args.verbose_steps or global_step % args.print_interval == 0 or disturbance_step == args.disturbance_steps - 1:
+                tracking_error = env.mount_qpos - nominal_mount_qpos - mount_position_offset
+                print_status(
+                    global_step,
+                    phase_name,
+                    disturbance_step,
+                    info,
+                    env,
+                    reference_info["smc_pose"],
+                    extra=(
+                        f"mount_target_offset={mount_position_offset} "
+                        f"mount_actual_offset={env.mount_qpos - nominal_mount_qpos} "
+                        f"mount_tracking_error_norm={np.linalg.norm(tracking_error, axis=1)} "
+                        f"control_source={'estimated_xid' if args.use_observer_estimates_for_control else 'true_trajectory'} "
+                        f"smc_reference={reference_info['mode']} requested_smc_reference={reference_info['requested_mode']} "
+                        f"xd_to_xc_pos_norm={reference_info['xd_to_xc_pos_norm']} "
+                        f"xd_to_xc_rot_norm={reference_info['xd_to_xc_rot_norm']} "
+                        f"xc_disabled_until_weld={reference_info['requested_mode'] == 'xc' and reference_info['mode'] != 'xc'} "
+                    ),
+                )
+            global_step += 1
+
+        env.set_mount_disturbance(np.zeros((2, 6), dtype=np.float64))
+        if mount_disturbance_log["time"]:
+            env.set_mount_qpos(nominal_mount_qpos, prescribe=True)
+            env.clear_mount_qpos_prescription()
+
+        # Step 9: 扰动结束后继续保持step8的固定物体目标位置
+        post_disturbance_hold_start = current_targets.copy()
+        global_step, current_targets, _ = run_eef_phase(
+            env,
+            args,
+            "smc_post_disturbance_object_hold",
+            args.post_disturbance_hold_steps,
+            post_disturbance_hold_start,
+            post_disturbance_hold_start.copy(),
+            gripper_closed,
+            base_target,
+            global_step,
+            wrench_log=wrench_log,
+            internal_wrench_log=internal_wrench_log,
+            object_tracking_log=object_tracking_log,
+            xir_log=xir_log,
+            xd_log=xd_log,
+            desired_object_start_pose=current_object_target_pose.copy(),
+            desired_object_target_pose=current_object_target_pose.copy(),
+        )
+
+        plot_eef_wrench_log(wrench_log, output_path=args.wrench_plot_path, show=args.show_wrench_plot)
+        plot_internal_wrench_log(
+            internal_wrench_log,
+            output_path=args.internal_wrench_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_load_distribution_log(
+            internal_wrench_log,
+            output_path=args.load_distribution_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_qs_object_parameter_log(
+            internal_wrench_log,
+            output_path=args.qs_object_parameter_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_xir_estimation_log(
+            xir_log,
+            output_path=args.xir_estimation_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_xd_estimation_log(
+            xd_log,
+            output_path=args.xd_estimation_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_mount_disturbance_log(
+            mount_disturbance_log,
+            output_path=args.mount_disturbance_plot_path,
+            show=args.show_wrench_plot,
+        )
+        plot_object_tracking_log(
+            object_tracking_log,
+            output_path=args.object_tracking_plot_path,
+            show=args.show_wrench_plot,
+        )
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
