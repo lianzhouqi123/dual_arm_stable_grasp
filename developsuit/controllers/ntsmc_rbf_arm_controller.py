@@ -37,6 +37,14 @@ class SingleArmNTSMCRBFController:
     Constructor validation enforces positive uniform lower bounds for both
     scheduled gains and keeps the fixed robust gain above the declared
     uncertainty upper bound.
+
+    ``control_mode="frequency_shaped_impedance"`` preserves the original law
+    while high-frequency internal-wrench activity is low.  As that activity
+    rises, it continuously replaces raw NTSMC errors/reference acceleration by
+    low-pass values, adds an explicit task-space K/D impedance, gates dynamic
+    RBF adaptation, and applies a bounded high-frequency internal-wrench
+    unloading command.  Quasi-static constant-basis RBF adaptation remains
+    available for gravity-related steady-state offsets.
     """
 
     def __init__(
@@ -55,6 +63,8 @@ class SingleArmNTSMCRBFController:
         kv_delta=0.0,
         ks=(50.0, 50.0, 50.0, 5.0, 5.0, 5.0),
         ks_min=None,
+        nonsingular_twist_boundary=0.0,
+        terminal_surface_boundary=0.0,
         internal_force_low=0.0,
         internal_force_high=1.0,
         gain_scheduling_enabled=True,
@@ -66,6 +76,9 @@ class SingleArmNTSMCRBFController:
         rbf_width=1.5,
         rbf_input_scale=1.0,
         rbf_adaptation_gain=1.0,
+        rbf_bias_adaptation_gain=None,
+        rbf_adaptation_deadzone=0.0,
+        rbf_bias_adaptation_activity_threshold=0.02,
         rbf_leak=1e-4,
         rbf_weight_limit=50.0,
         rbf_output_limit=20.0,
@@ -73,6 +86,7 @@ class SingleArmNTSMCRBFController:
         rbf_seed=0,
         wrench_limits=np.inf,
         torque_limits=np.inf,
+        torque_limit_safety=1.0,
         use_bias_compensation=True,
         internal_wrench_feedforward_scale=1.0,
         use_dr0=False,
@@ -82,6 +96,21 @@ class SingleArmNTSMCRBFController:
         wrench_soft_scale=0.6,
         task_term_limits=np.inf,
         task_term_soft_scale=0.5,
+        control_mode="ntsmc_tracking",
+        tracking_filter_cutoff_hz=15.0,
+        reference_acc_filter_cutoff_hz=15.0,
+        inner_impedance_stiffness=(2000.0, 2000.0, 2500.0, 80.0, 80.0, 80.0),
+        inner_impedance_damping=(60.0, 60.0, 70.0, 4.0, 4.0, 4.0),
+        inner_impedance_soft_stiffness_scale=0.2,
+        inner_impedance_soft_damping_scale=0.45,
+        ntsmc_soft_scale=0.25,
+        rbf_high_frequency_cutoff_hz=15.0,
+        rbf_high_frequency_wrench_threshold=np.inf,
+        high_frequency_wrench_feedback_scale=0.0,
+        high_frequency_wrench_feedback_sign=-1.0,
+        joint_posture_stiffness=0.0,
+        joint_posture_damping=0.0,
+        joint_posture_torque_limit=np.inf,
     ):
         self.model = model
         self.data = data
@@ -113,6 +142,14 @@ class SingleArmNTSMCRBFController:
         self.kv_delta = self._expand6(kv_delta, "kv_delta")
         self.ks0 = self._expand6(ks, "ks")
         self.ks_min = self.ks0.copy() if ks_min is None else self._expand6(ks_min, "ks_min")
+        self.nonsingular_twist_boundary = self._expand6(
+            nonsingular_twist_boundary,
+            "nonsingular_twist_boundary",
+        )
+        self.terminal_surface_boundary = self._expand6(
+            terminal_surface_boundary,
+            "terminal_surface_boundary",
+        )
         self.internal_force_low = float(internal_force_low)
         self.internal_force_high = float(internal_force_high)
         self.gain_scheduling_enabled = bool(gain_scheduling_enabled)
@@ -132,6 +169,13 @@ class SingleArmNTSMCRBFController:
             raise ValueError("ks and ks_min must be positive")
         if np.any(self.ks_min > self.ks0):
             raise ValueError("ks_min must not exceed ks")
+        if (
+            np.any(~np.isfinite(self.nonsingular_twist_boundary))
+            or np.any(self.nonsingular_twist_boundary < 0.0)
+            or np.any(~np.isfinite(self.terminal_surface_boundary))
+            or np.any(self.terminal_surface_boundary < 0.0)
+        ):
+            raise ValueError("NTSMC fractional-power boundary layers must be finite and nonnegative")
         if not np.isfinite(self.internal_force_low) or self.internal_force_low < 0.0:
             raise ValueError("internal_force_low must be finite and nonnegative")
         if not np.isfinite(self.internal_force_high) or self.internal_force_high <= self.internal_force_low:
@@ -153,10 +197,13 @@ class SingleArmNTSMCRBFController:
         self.ks = self.ks0.copy()
         self.wrench_limits = self._expand6(wrench_limits, "wrench_limits")
         self.torque_limits = self._expand_joint(torque_limits, "torque_limits")
+        self.torque_limit_safety = float(torque_limit_safety)
         if np.any(np.isnan(self.wrench_limits)) or np.any(np.isnan(self.torque_limits)):
             raise ValueError("wrench_limits and torque_limits must not contain NaN")
         if np.any(self.wrench_limits <= 0.0) or np.any(self.torque_limits <= 0.0):
             raise ValueError("wrench_limits and torque_limits must be positive")
+        if not np.isfinite(self.torque_limit_safety) or not 0.0 < self.torque_limit_safety <= 1.0:
+            raise ValueError("torque_limit_safety must satisfy 0 < safety <= 1")
         self.use_bias_compensation = bool(use_bias_compensation)
         self.use_dr0 = bool(use_dr0)
         self.dr0_rotational_inertia_floor = self._expand3(
@@ -167,6 +214,52 @@ class SingleArmNTSMCRBFController:
         self.wrench_soft_scale = self._expand6(wrench_soft_scale, "wrench_soft_scale")
         self.task_term_limits = self._expand6(task_term_limits, "task_term_limits")
         self.task_term_soft_scale = self._expand6(task_term_soft_scale, "task_term_soft_scale")
+        self.control_mode = str(control_mode)
+        if self.control_mode not in ("ntsmc_tracking", "frequency_shaped_impedance"):
+            raise ValueError(
+                "control_mode must be 'ntsmc_tracking' or 'frequency_shaped_impedance'"
+            )
+        self.tracking_filter_cutoff_hz = float(tracking_filter_cutoff_hz)
+        self.reference_acc_filter_cutoff_hz = float(reference_acc_filter_cutoff_hz)
+        self.inner_impedance_stiffness = self._expand6(
+            inner_impedance_stiffness,
+            "inner_impedance_stiffness",
+        )
+        self.inner_impedance_damping = self._expand6(
+            inner_impedance_damping,
+            "inner_impedance_damping",
+        )
+        self.inner_impedance_soft_stiffness_scale = self._expand6(
+            inner_impedance_soft_stiffness_scale,
+            "inner_impedance_soft_stiffness_scale",
+        )
+        self.inner_impedance_soft_damping_scale = self._expand6(
+            inner_impedance_soft_damping_scale,
+            "inner_impedance_soft_damping_scale",
+        )
+        self.ntsmc_soft_scale = self._expand6(ntsmc_soft_scale, "ntsmc_soft_scale")
+        self.rbf_high_frequency_cutoff_hz = float(rbf_high_frequency_cutoff_hz)
+        self.rbf_high_frequency_wrench_threshold = self._expand6(
+            rbf_high_frequency_wrench_threshold,
+            "rbf_high_frequency_wrench_threshold",
+        )
+        self.high_frequency_wrench_feedback_scale = self._expand6(
+            high_frequency_wrench_feedback_scale,
+            "high_frequency_wrench_feedback_scale",
+        )
+        self.high_frequency_wrench_feedback_sign = float(high_frequency_wrench_feedback_sign)
+        self.joint_posture_stiffness = self._expand_joint(
+            joint_posture_stiffness,
+            "joint_posture_stiffness",
+        )
+        self.joint_posture_damping = self._expand_joint(
+            joint_posture_damping,
+            "joint_posture_damping",
+        )
+        self.joint_posture_torque_limit = self._expand_joint(
+            joint_posture_torque_limit,
+            "joint_posture_torque_limit",
+        )
         if np.any(~np.isfinite(self.dr0_rotational_inertia_floor)) or np.any(self.dr0_rotational_inertia_floor < 0.0):
             raise ValueError("dr0_rotational_inertia_floor must be finite and nonnegative")
         if not np.isfinite(self.robust_boundary_soft_scale) or self.robust_boundary_soft_scale < 1.0:
@@ -177,12 +270,50 @@ class SingleArmNTSMCRBFController:
             raise ValueError("task_term_limits must be positive or inf")
         if np.any(~np.isfinite(self.task_term_soft_scale)) or np.any(self.task_term_soft_scale <= 0.0):
             raise ValueError("task_term_soft_scale must be finite and positive")
+        for name, cutoff in (
+            ("tracking_filter_cutoff_hz", self.tracking_filter_cutoff_hz),
+            ("reference_acc_filter_cutoff_hz", self.reference_acc_filter_cutoff_hz),
+            ("rbf_high_frequency_cutoff_hz", self.rbf_high_frequency_cutoff_hz),
+        ):
+            if not np.isfinite(cutoff) or cutoff <= 0.0:
+                raise ValueError(f"{name} must be finite and positive")
+        for name, value in (
+            ("inner_impedance_stiffness", self.inner_impedance_stiffness),
+            ("inner_impedance_damping", self.inner_impedance_damping),
+            ("inner_impedance_soft_stiffness_scale", self.inner_impedance_soft_stiffness_scale),
+            ("inner_impedance_soft_damping_scale", self.inner_impedance_soft_damping_scale),
+            ("ntsmc_soft_scale", self.ntsmc_soft_scale),
+        ):
+            if np.any(~np.isfinite(value)) or np.any(value <= 0.0):
+                raise ValueError(f"{name} must be finite and positive")
+        if (
+            np.any(np.isnan(self.rbf_high_frequency_wrench_threshold))
+            or np.any(self.rbf_high_frequency_wrench_threshold <= 0.0)
+        ):
+            raise ValueError("rbf_high_frequency_wrench_threshold must be positive or inf")
+        if (
+            np.any(~np.isfinite(self.high_frequency_wrench_feedback_scale))
+            or np.any(self.high_frequency_wrench_feedback_scale < 0.0)
+        ):
+            raise ValueError("high_frequency_wrench_feedback_scale must be finite and nonnegative")
+        if not np.isfinite(self.high_frequency_wrench_feedback_sign) or abs(
+            abs(self.high_frequency_wrench_feedback_sign) - 1.0
+        ) > 1e-12:
+            raise ValueError("high_frequency_wrench_feedback_sign must be either -1 or +1")
+        if np.any(~np.isfinite(self.joint_posture_stiffness)) or np.any(self.joint_posture_stiffness < 0.0):
+            raise ValueError("joint_posture_stiffness must be finite and nonnegative")
+        if np.any(~np.isfinite(self.joint_posture_damping)) or np.any(self.joint_posture_damping < 0.0):
+            raise ValueError("joint_posture_damping must be finite and nonnegative")
+        if np.any(np.isnan(self.joint_posture_torque_limit)) or np.any(self.joint_posture_torque_limit <= 0.0):
+            raise ValueError("joint_posture_torque_limit must be positive or inf")
         self.arm_dynamics = arm_dynamics
         if self.use_dr0 and self.arm_dynamics is None:
             raise ValueError(
                 "use_dr0=True requires arm_dynamics=PinocchioArmDynamics "
                 "for the same six-joint arm"
             )
+        if self.control_mode == "frequency_shaped_impedance" and not self.use_dr0:
+            raise ValueError("frequency_shaped_impedance requires use_dr0=True")
         self.internal_wrench_feedforward_scale = self._expand6(
             internal_wrench_feedforward_scale,
             "internal_wrench_feedforward_scale",
@@ -197,7 +328,42 @@ class SingleArmNTSMCRBFController:
         if self.rbf_width <= 0.0:
             raise ValueError("rbf_width must be positive")
         self.rbf_input_scale = self._expand_rbf_input(rbf_input_scale, "rbf_input_scale")
-        self.rbf_adaptation_gain = float(rbf_adaptation_gain)
+        self.rbf_adaptation_gain = self._expand6(
+            rbf_adaptation_gain,
+            "rbf_adaptation_gain",
+        )
+        if np.any(~np.isfinite(self.rbf_adaptation_gain)) or np.any(
+            self.rbf_adaptation_gain <= 0.0
+        ):
+            raise ValueError("rbf_adaptation_gain must be finite and positive")
+        if rbf_bias_adaptation_gain is None:
+            rbf_bias_adaptation_gain = self.rbf_adaptation_gain.copy()
+        self.rbf_bias_adaptation_gain = self._expand6(
+            rbf_bias_adaptation_gain,
+            "rbf_bias_adaptation_gain",
+        )
+        if np.any(~np.isfinite(self.rbf_bias_adaptation_gain)) or np.any(
+            self.rbf_bias_adaptation_gain <= 0.0
+        ):
+            raise ValueError("rbf_bias_adaptation_gain must be finite and positive")
+        self.rbf_adaptation_deadzone = self._expand6(
+            rbf_adaptation_deadzone,
+            "rbf_adaptation_deadzone",
+        )
+        if np.any(~np.isfinite(self.rbf_adaptation_deadzone)) or np.any(
+            self.rbf_adaptation_deadzone < 0.0
+        ):
+            raise ValueError("rbf_adaptation_deadzone must be finite and nonnegative")
+        self.rbf_bias_adaptation_activity_threshold = float(
+            rbf_bias_adaptation_activity_threshold
+        )
+        if (
+            not np.isfinite(self.rbf_bias_adaptation_activity_threshold)
+            or self.rbf_bias_adaptation_activity_threshold <= 0.0
+        ):
+            raise ValueError(
+                "rbf_bias_adaptation_activity_threshold must be finite and positive"
+            )
         self.rbf_leak = float(rbf_leak)
         self.rbf_weight_limit = float(rbf_weight_limit)
         self.rbf_output_limit = self._expand6(rbf_output_limit, "rbf_output_limit")
@@ -209,22 +375,51 @@ class SingleArmNTSMCRBFController:
             high=self.rbf_center_range,
             size=(self.rbf_num_centers, self.rbf_input_dim),
         )
+        # Center 0 is reserved for the constant bias basis in _rbf_features.
         self.rbf_centers[0] = 0.0
         self.rbf_weights = np.zeros((self.rbf_num_centers, 6), dtype=np.float64)
         self.rbf_time = 0.0
 
         self.qpos_adrs = self.model.jnt_qposadr[self.arm_joint_ids]
         self.dof_adrs = self.model.jnt_dofadr[self.arm_joint_ids]
+        self.joint_posture_reference = self.data.qpos[self.qpos_adrs].copy()
         self.jacp = np.zeros((3, self.model.nv), dtype=np.float64)
         self.jacr = np.zeros((3, self.model.nv), dtype=np.float64)
         self.body_jacp = np.zeros((3, self.model.nv), dtype=np.float64)
         self.body_jacr = np.zeros((3, self.model.nv), dtype=np.float64)
         self.last_info = {}
+        self._frequency_filters_initialized = False
+        self._pose_error_low = np.zeros(6, dtype=np.float64)
+        self._twist_error_low = np.zeros(6, dtype=np.float64)
+        self._target_acc_low = np.zeros(6, dtype=np.float64)
+        self._internal_wrench_low = np.zeros(6, dtype=np.float64)
 
     def reset(self):
         self.rbf_weights[:] = 0.0
         self.rbf_time = 0.0
         self.last_info = {}
+        self._frequency_filters_initialized = False
+        self._pose_error_low[:] = 0.0
+        self._twist_error_low[:] = 0.0
+        self._target_acc_low[:] = 0.0
+        self._internal_wrench_low[:] = 0.0
+        self.joint_posture_reference = self.data.qpos[self.qpos_adrs].copy()
+
+    def freeze_rbf_compensation_as_bias(self):
+        """Preserve the current learned output as a state-independent bias."""
+        if "rbf_wrench_unclipped" not in self.last_info:
+            return np.zeros(6, dtype=np.float64)
+        learned_output = np.asarray(
+            self.last_info["rbf_wrench_unclipped"],
+            dtype=np.float64,
+        ).reshape(6)
+        self.rbf_weights[:] = 0.0
+        self.rbf_weights[0] = np.clip(
+            learned_output,
+            -self.rbf_weight_limit,
+            self.rbf_weight_limit,
+        )
+        return self.rbf_weights[0].copy()
 
     def run(
         self,
@@ -235,6 +430,7 @@ class SingleArmNTSMCRBFController:
         internal_wrench_world=None,
         paper_preview_si_world=None,
         softness_alpha=None,
+        rbf_update_enabled=True,
     ):
         x_c_pose_world = self._require_pose7(x_c_pose_world, "x_c_pose_world")
         dx_c_world = np.zeros(6, dtype=np.float64) if dx_c_world is None else self._require6(dx_c_world, "dx_c_world")
@@ -276,8 +472,36 @@ class SingleArmNTSMCRBFController:
         # Paper convention: actual minus reference.
         pose_error_paper = self._pose_error(current_rel_pose, target_rel_pose)
         twist_error_paper = current_rel_twist - target_rel_twist
-        terminal_twist = self._sig_power(twist_error_paper, self.p_over_q)
-        sliding_surface = pose_error_paper + self.beta * self.q_over_p * terminal_twist
+        frequency_state = self._update_frequency_filters(
+            pose_error=pose_error_paper,
+            twist_error=twist_error_paper,
+            target_acc=target_rel_acc,
+            internal_wrench=internal_wrench_world if self.use_dr0 else internal_wrench_base,
+        )
+        if self.control_mode == "frequency_shaped_impedance":
+            frequency_shaping_alpha = frequency_state["frequency_shaping_alpha"]
+            ntsmc_pose_error = (
+                pose_error_paper
+                + frequency_shaping_alpha
+                * (frequency_state["pose_error_low"] - pose_error_paper)
+            )
+            ntsmc_twist_error = (
+                twist_error_paper
+                + frequency_shaping_alpha
+                * (frequency_state["twist_error_low"] - twist_error_paper)
+            )
+            target_acc_for_control = (
+                target_rel_acc
+                + frequency_shaping_alpha
+                * (frequency_state["target_acc_low"] - target_rel_acc)
+            )
+        else:
+            frequency_shaping_alpha = np.zeros(6, dtype=np.float64)
+            ntsmc_pose_error = pose_error_paper
+            ntsmc_twist_error = twist_error_paper
+            target_acc_for_control = target_rel_acc
+        terminal_twist = self._sig_power(ntsmc_twist_error, self.p_over_q)
+        sliding_surface = ntsmc_pose_error + self.beta * self.q_over_p * terminal_twist
         (
             gain_schedule_alpha,
             gain_schedule_alpha_raw,
@@ -294,12 +518,17 @@ class SingleArmNTSMCRBFController:
                 ks_scheduled,
             ) = self._scheduled_gains(internal_wrench_world, softness_alpha=softness_alpha)
 
-        nonsingular_acc = (1.0 / self.beta) * self._sig_power(
-            twist_error_paper,
+        nonsingular_acc = (1.0 / self.beta) * self._smooth_sig_power(
+            ntsmc_twist_error,
             2.0 - self.p_over_q,
+            self.nonsingular_twist_boundary,
         )
         reaching_linear = kv_scheduled * sliding_surface
-        reaching_terminal = ks_scheduled * self._sig_power(sliding_surface, self.q_over_p)
+        reaching_terminal = ks_scheduled * self._smooth_sig_power(
+            sliding_surface,
+            self.q_over_p,
+            self.terminal_surface_boundary,
+        )
         boundary_scale = (
             1.0
             if softness_alpha is None
@@ -311,22 +540,40 @@ class SingleArmNTSMCRBFController:
         rbf_info = self._rbf_compensation(
             qvel=qvel,
             target_rel_twist=target_rel_twist,
-            target_rel_acc=target_rel_acc,
-            pose_error_paper=pose_error_paper,
-            twist_error_paper=twist_error_paper,
+            target_rel_acc=target_acc_for_control,
+            pose_error_paper=ntsmc_pose_error,
+            twist_error_paper=ntsmc_twist_error,
             sliding_surface=sliding_surface,
-            update=self.rbf_enabled,
+            update=self.rbf_enabled and bool(rbf_update_enabled),
+            dynamic_update_mask=frequency_state["rbf_dynamic_update_mask"],
         )
         rbf_wrench = rbf_info["wrench"]
 
-        task_term = (
-            target_rel_acc
+        ntsmc_acc = (
             - nonsingular_acc
             - reaching_linear
             - reaching_terminal
-            + rbf_wrench
             + robust_wrench
         )
+        impedance_alpha = (
+            gain_schedule_alpha_raw
+            if softness_alpha is None
+            else float(softness_alpha)
+        )
+        if self.control_mode == "frequency_shaped_impedance":
+            inner_stiffness, inner_damping, ntsmc_scale = (
+                self._scheduled_inner_impedance(impedance_alpha)
+            )
+            ntsmc_scale = (
+                np.ones(6, dtype=np.float64)
+                + frequency_shaping_alpha * (ntsmc_scale - 1.0)
+            )
+            ntsmc_acc = ntsmc_scale * ntsmc_acc
+        else:
+            inner_stiffness = np.zeros(6, dtype=np.float64)
+            inner_damping = np.zeros(6, dtype=np.float64)
+            ntsmc_scale = np.ones(6, dtype=np.float64)
+        task_term = target_acc_for_control + ntsmc_acc + rbf_wrench
         task_term_limit = self.task_term_limits * (
             1.0
             if softness_alpha is None
@@ -335,21 +582,67 @@ class SingleArmNTSMCRBFController:
         task_term = np.clip(task_term, -task_term_limit, task_term_limit)
         if self.use_dr0:
             dr0, jac_world = self._dr0_world()
-            wrench_cmd_raw = internal_wrench_feedforward + dr0 @ task_term
+            impedance_wrench = (
+                frequency_shaping_alpha
+                * (
+                    -inner_stiffness * pose_error_paper
+                    -inner_damping * twist_error_paper
+                )
+            )
+            high_frequency_unloading_wrench = (
+                self.high_frequency_wrench_feedback_sign
+                * self.high_frequency_wrench_feedback_scale
+                * frequency_shaping_alpha
+                * frequency_state["internal_wrench_high"]
+                if self.control_mode == "frequency_shaped_impedance"
+                else np.zeros(6, dtype=np.float64)
+            )
+            wrench_cmd_raw = (
+                internal_wrench_feedforward
+                + dr0 @ task_term
+                + impedance_wrench
+                + high_frequency_unloading_wrench
+            )
         else:
             dr0 = None
             jac_world = None
+            impedance_wrench = np.zeros(6, dtype=np.float64)
+            high_frequency_unloading_wrench = np.zeros(6, dtype=np.float64)
             wrench_cmd_raw = internal_wrench_feedforward + task_term
         wrench_limits_scheduled = self.wrench_limits * (
             1.0
             if softness_alpha is None
             else (1.0 - gain_schedule_alpha) + gain_schedule_alpha * self.wrench_soft_scale
         )
-        wrench_cmd = np.clip(wrench_cmd_raw, -wrench_limits_scheduled, wrench_limits_scheduled)
+        wrench_cmd_pre_torque_scale = np.clip(
+            wrench_cmd_raw,
+            -wrench_limits_scheduled,
+            wrench_limits_scheduled,
+        )
 
-        torque_raw = (jac_world.T if self.use_dr0 else jac_rel.T) @ wrench_cmd
+        qpos = self.data.qpos[self.qpos_adrs].copy()
+        posture_error = self._wrap_to_pi(self.joint_posture_reference - qpos)
+        posture_torque_raw = self.joint_posture_stiffness * posture_error - self.joint_posture_damping * qvel
+        posture_torque = np.clip(
+            posture_torque_raw,
+            -self.joint_posture_torque_limit,
+            self.joint_posture_torque_limit,
+        )
+
         bias_torque = self.data.qfrc_bias[self.dof_adrs].copy() if self.use_bias_compensation else np.zeros(6)
-        torque_raw = torque_raw + bias_torque
+        torque_fixed = bias_torque + posture_torque
+        torque_task_raw_pre_scale = (jac_world.T if self.use_dr0 else jac_rel.T) @ wrench_cmd_pre_torque_scale
+        torque_raw_pre_scale = torque_task_raw_pre_scale + torque_fixed
+        torque_limit_ratio_pre_scale = np.abs(torque_raw_pre_scale) / self.torque_limits
+        finite_ratio = torque_limit_ratio_pre_scale[np.isfinite(torque_limit_ratio_pre_scale)]
+        torque_limit_ratio_peak_pre_scale = float(np.max(finite_ratio)) if finite_ratio.size else 0.0
+        torque_limit_scale = 1.0
+        if torque_limit_ratio_peak_pre_scale > self.torque_limit_safety:
+            torque_limit_scale = self.torque_limit_safety / torque_limit_ratio_peak_pre_scale
+        wrench_cmd = wrench_cmd_pre_torque_scale * torque_limit_scale
+        torque_task_raw = torque_task_raw_pre_scale * torque_limit_scale
+        torque_raw = torque_task_raw + torque_fixed
+        torque_limit_ratio = np.abs(torque_raw) / self.torque_limits
         torque = np.clip(torque_raw, -self.torque_limits, self.torque_limits)
         self.data.ctrl[self.arm_actuator_ids] = torque
 
@@ -365,6 +658,12 @@ class SingleArmNTSMCRBFController:
             "twist_error": tracking_twist_error.copy(),
             "paper_pose_error": pose_error_paper.copy(),
             "paper_twist_error": twist_error_paper.copy(),
+            "ntsmc_pose_error": ntsmc_pose_error.copy(),
+            "ntsmc_twist_error": ntsmc_twist_error.copy(),
+            "pose_error_low": frequency_state["pose_error_low"].copy(),
+            "pose_error_high": frequency_state["pose_error_high"].copy(),
+            "twist_error_low": frequency_state["twist_error_low"].copy(),
+            "twist_error_high": frequency_state["twist_error_high"].copy(),
             "sliding_surface": sliding_surface.copy(),
             "beta": self.beta.copy(),
             "p": int(self.p),
@@ -387,8 +686,10 @@ class SingleArmNTSMCRBFController:
             "ks_lower_bound": self.ks_lower_bound.copy(),
             "ks_uniform_lower_bound": float(self.ks_uniform_lower_bound),
             "nonsingular_acc": nonsingular_acc.copy(),
+            "nonsingular_twist_boundary": self.nonsingular_twist_boundary.copy(),
             "reaching_linear": reaching_linear.copy(),
             "reaching_terminal": reaching_terminal.copy(),
+            "terminal_surface_boundary": self.terminal_surface_boundary.copy(),
             "robust_wrench": robust_wrench.copy(),
             "robust_gain": self.robust_gain.copy(),
             "robust_slope": float(robust_slope_scheduled),
@@ -402,18 +703,52 @@ class SingleArmNTSMCRBFController:
             "rbf_wrench_unclipped": rbf_info["wrench_unclipped"].copy(),
             "rbf_weight_dot_norm": float(np.linalg.norm(rbf_info["weight_dot"])),
             "rbf_weight_norm": float(np.linalg.norm(self.rbf_weights)),
+            "rbf_adaptation_gain": self.rbf_adaptation_gain.copy(),
+            "rbf_bias_adaptation_gain": self.rbf_bias_adaptation_gain.copy(),
+            "rbf_adaptation_deadzone": self.rbf_adaptation_deadzone.copy(),
+            "rbf_feature_energy": float(rbf_info["feature_energy"]),
+            "rbf_bias_adaptation_active": rbf_info["bias_adaptation_active"].copy(),
+            "rbf_dynamic_update_mask": rbf_info["dynamic_update_mask"].copy(),
+            "rbf_normalized_activity": rbf_info["normalized_activity"].copy(),
             "rbf_enabled": bool(self.rbf_enabled),
+            "rbf_update_enabled": bool(self.rbf_enabled and rbf_update_enabled),
             "wrench_cmd_raw": wrench_cmd_raw.copy(),
+            "wrench_cmd_pre_torque_scale": wrench_cmd_pre_torque_scale.copy(),
             "wrench_cmd": wrench_cmd.copy(),
             "wrench_limits": wrench_limits_scheduled.copy(),
             "wrench_limits_hard": self.wrench_limits.copy(),
             "wrench_soft_scale": self.wrench_soft_scale.copy(),
-            "wrench_saturated": bool(np.any(np.abs(wrench_cmd_raw - wrench_cmd) > 1e-12)),
+            "wrench_saturated": bool(np.any(np.abs(wrench_cmd_raw - wrench_cmd_pre_torque_scale) > 1e-12)),
+            "torque_limit_scale": float(torque_limit_scale),
+            "torque_limit_safety": float(self.torque_limit_safety),
+            "torque_scaled": bool(torque_limit_scale < 1.0 - 1e-12),
+            "torque_task_raw_pre_scale": torque_task_raw_pre_scale.copy(),
+            "torque_raw_pre_scale": torque_raw_pre_scale.copy(),
+            "torque_limit_ratio_pre_scale": torque_limit_ratio_pre_scale.copy(),
+            "torque_limit_ratio": torque_limit_ratio.copy(),
             "internal_wrench_feedforward_scale": self.internal_wrench_feedforward_scale.copy(),
             "internal_wrench_feedforward": internal_wrench_feedforward.copy(),
             "use_dr0": bool(self.use_dr0),
             "task_frame": "world" if self.use_dr0 else "arm_base",
             "task_term": task_term.copy(),
+            "target_acc_for_control": target_acc_for_control.copy(),
+            "target_acc_high": frequency_state["target_acc_high"].copy(),
+            "ntsmc_acc": ntsmc_acc.copy(),
+            "ntsmc_scale": ntsmc_scale.copy(),
+            "inner_impedance_stiffness": inner_stiffness.copy(),
+            "inner_impedance_damping": inner_damping.copy(),
+            "impedance_wrench": impedance_wrench.copy(),
+            "high_frequency_unloading_wrench": high_frequency_unloading_wrench.copy(),
+            "high_frequency_wrench_feedback_scale": self.high_frequency_wrench_feedback_scale.copy(),
+            "high_frequency_wrench_feedback_sign": float(self.high_frequency_wrench_feedback_sign),
+            "impedance_alpha": float(impedance_alpha),
+            "frequency_shaping_alpha": frequency_shaping_alpha.copy(),
+            "tracking_filter_cutoff_hz": float(self.tracking_filter_cutoff_hz),
+            "reference_acc_filter_cutoff_hz": float(self.reference_acc_filter_cutoff_hz),
+            "rbf_high_frequency_cutoff_hz": float(self.rbf_high_frequency_cutoff_hz),
+            "rbf_high_frequency_wrench_threshold": self.rbf_high_frequency_wrench_threshold.copy(),
+            "internal_wrench_low": frequency_state["internal_wrench_low"].copy(),
+            "internal_wrench_high": frequency_state["internal_wrench_high"].copy(),
             "task_term_limits": task_term_limit.copy(),
             "task_term_limits_hard": self.task_term_limits.copy(),
             "task_term_soft_scale": self.task_term_soft_scale.copy(),
@@ -426,6 +761,14 @@ class SingleArmNTSMCRBFController:
             ),
             "use_bias_compensation": self.use_bias_compensation,
             "bias_torque": bias_torque.copy(),
+            "joint_posture_reference": self.joint_posture_reference.copy(),
+            "joint_posture_error": posture_error.copy(),
+            "joint_posture_torque_raw": posture_torque_raw.copy(),
+            "joint_posture_torque": posture_torque.copy(),
+            "joint_posture_stiffness": self.joint_posture_stiffness.copy(),
+            "joint_posture_damping": self.joint_posture_damping.copy(),
+            "joint_posture_torque_limit": self.joint_posture_torque_limit.copy(),
+            "torque_task_raw": torque_task_raw.copy(),
             "torque_raw": torque_raw.copy(),
             "torque": torque.copy(),
             "torque_limits": self.torque_limits.copy(),
@@ -437,9 +780,99 @@ class SingleArmNTSMCRBFController:
             "internal_wrench_world": internal_wrench_world.copy(),
             "internal_wrench_base": internal_wrench_base.copy(),
             "base_twist_world": self.base_twist_world.copy(),
-            "control_mode": "ntsmc_rbf_impedance_tracking",
+            "control_mode": self.control_mode,
         }
         return torque.copy()
+
+    def _update_frequency_filters(
+        self,
+        pose_error,
+        twist_error,
+        target_acc,
+        internal_wrench,
+    ):
+        """Split tracking errors into low/high-frequency components.
+
+        Only the low-frequency components drive NTSMC/RBF adaptation in the
+        frequency-shaped mode.  The raw errors remain available to the explicit
+        task-space impedance, so high-frequency motion sees a finite K/D law
+        instead of the terminal sliding-mode reaching law.
+        """
+        pose_error = self._require6(pose_error, "pose_error")
+        twist_error = self._require6(twist_error, "twist_error")
+        target_acc = self._require6(target_acc, "target_acc")
+        internal_wrench = self._require6(internal_wrench, "internal_wrench")
+        if not self._frequency_filters_initialized:
+            self._pose_error_low[:] = pose_error
+            self._twist_error_low[:] = twist_error
+            self._target_acc_low[:] = target_acc
+            self._internal_wrench_low[:] = internal_wrench
+            self._frequency_filters_initialized = True
+        else:
+            tracking_alpha = self._lowpass_alpha(self.tracking_filter_cutoff_hz)
+            acc_alpha = self._lowpass_alpha(self.reference_acc_filter_cutoff_hz)
+            wrench_alpha = self._lowpass_alpha(self.rbf_high_frequency_cutoff_hz)
+            self._pose_error_low += tracking_alpha * (pose_error - self._pose_error_low)
+            self._twist_error_low += tracking_alpha * (twist_error - self._twist_error_low)
+            self._target_acc_low += acc_alpha * (target_acc - self._target_acc_low)
+            self._internal_wrench_low += wrench_alpha * (
+                internal_wrench - self._internal_wrench_low
+            )
+        internal_wrench_high = internal_wrench - self._internal_wrench_low
+        if self.control_mode == "frequency_shaped_impedance":
+            frequency_ratio = np.divide(
+                np.abs(internal_wrench_high),
+                self.rbf_high_frequency_wrench_threshold,
+                out=np.zeros(6, dtype=np.float64),
+                where=np.isfinite(self.rbf_high_frequency_wrench_threshold),
+            )
+            frequency_shaping_alpha = np.clip(frequency_ratio, 0.0, 1.0)
+            frequency_shaping_alpha = (
+                frequency_shaping_alpha
+                * frequency_shaping_alpha
+                * (3.0 - 2.0 * frequency_shaping_alpha)
+            )
+            rbf_dynamic_update_mask = (
+                np.abs(internal_wrench_high)
+                <= self.rbf_high_frequency_wrench_threshold
+            )
+        else:
+            frequency_shaping_alpha = np.zeros(6, dtype=np.float64)
+            rbf_dynamic_update_mask = np.ones(6, dtype=bool)
+        return {
+            "pose_error_low": self._pose_error_low.copy(),
+            "pose_error_high": pose_error - self._pose_error_low,
+            "twist_error_low": self._twist_error_low.copy(),
+            "twist_error_high": twist_error - self._twist_error_low,
+            "target_acc_low": self._target_acc_low.copy(),
+            "target_acc_high": target_acc - self._target_acc_low,
+            "internal_wrench_low": self._internal_wrench_low.copy(),
+            "internal_wrench_high": internal_wrench_high.copy(),
+            "frequency_shaping_alpha": frequency_shaping_alpha.copy(),
+            "rbf_dynamic_update_mask": rbf_dynamic_update_mask.copy(),
+        }
+
+    def _lowpass_alpha(self, cutoff_hz):
+        return 1.0 - np.exp(-2.0 * np.pi * float(cutoff_hz) * self.timestep)
+
+    def _scheduled_inner_impedance(self, alpha):
+        alpha = float(np.clip(alpha, 0.0, 1.0))
+        inner_stiffness = self._log_interp_positive(
+            self.inner_impedance_stiffness,
+            self.inner_impedance_stiffness * self.inner_impedance_soft_stiffness_scale,
+            alpha,
+        )
+        inner_damping = self._log_interp_positive(
+            self.inner_impedance_damping,
+            self.inner_impedance_damping * self.inner_impedance_soft_damping_scale,
+            alpha,
+        )
+        ntsmc_scale = self._log_interp_positive(
+            np.ones(6, dtype=np.float64),
+            self.ntsmc_soft_scale,
+            alpha,
+        )
+        return inner_stiffness, inner_damping, ntsmc_scale
 
     def _scheduled_gains(self, internal_wrench, softness_alpha=None):
         """Return effective/raw alpha and gains for the internal-wrench norm."""
@@ -516,7 +949,7 @@ class SingleArmNTSMCRBFController:
                 "instance via arm_dynamics"
             )
         jac_world = self.eef_jacobian_in_world
-        qpos = self.data.qpos[self.qpos_adrs]
+        qpos = self._wrap_to_pi(self.data.qpos[self.qpos_adrs])
         mass = np.asarray(self.arm_dynamics.mass_matrix(qpos), dtype=np.float64)
         if mass.shape != (6, 6):
             raise ValueError(f"arm_dynamics.mass_matrix must return (6, 6), got {mass.shape}")
@@ -568,6 +1001,7 @@ class SingleArmNTSMCRBFController:
         twist_error_paper,
         sliding_surface,
         update,
+        dynamic_update_mask=None,
     ):
         input_vec = self._rbf_input(
             qvel=qvel,
@@ -580,8 +1014,53 @@ class SingleArmNTSMCRBFController:
         wrench_unclipped = features @ self.rbf_weights
         wrench = np.clip(wrench_unclipped, -self.rbf_output_limit, self.rbf_output_limit)
 
-        adaptive_signal = self.beta * np.power(np.abs(twist_error_paper) + 1e-9, self.p_over_q - 1.0) * sliding_surface
-        weight_dot = -self.rbf_adaptation_gain * np.outer(features, adaptive_signal)
+        # Paper term: retain the beta and velocity-error factors from the
+        # Lyapunov-oriented NTSMC/RBF law.
+        beta = getattr(self, "beta", np.ones(6, dtype=np.float64))
+        p_over_q = getattr(self, "p_over_q", 5.0 / 3.0)
+        paper_gain = getattr(self, "rbf_adaptation_gain", np.ones(6, dtype=np.float64))
+        bias_gain = getattr(self, "rbf_bias_adaptation_gain", paper_gain)
+        paper_signal = (
+            beta
+            * np.power(np.abs(twist_error_paper), p_over_q - 1.0)
+            * sliding_surface
+        )
+        paper_weight_dot = -np.outer(features, paper_gain * paper_signal)
+        if dynamic_update_mask is None:
+            dynamic_update_mask = np.ones(6, dtype=bool)
+        else:
+            dynamic_update_mask = np.asarray(dynamic_update_mask, dtype=bool).reshape(6)
+        paper_weight_dot[:, ~dynamic_update_mask] = 0.0
+
+        # Bias term: learn only the constant basis during quasi-static motion,
+        # so static gravity can be learned without absorbing trajectory dynamics.
+        bias_signal = np.sign(sliding_surface) * np.maximum(
+            np.abs(sliding_surface) - self.rbf_adaptation_deadzone,
+            0.0,
+        )
+        feature_energy = max(float(features @ features), 1e-12)
+        normalized_activity = np.maximum.reduce([
+            np.abs(target_rel_twist / self.rbf_input_scale[12:18]),
+            np.abs(target_rel_acc / self.rbf_input_scale[18:24]),
+        ])
+        bias_adaptation_active = (
+            normalized_activity <= self.rbf_bias_adaptation_activity_threshold
+        )
+        # A quasi-static channel is represented by the dedicated constant
+        # basis.  Updating all Gaussian bases from residual sensor/solver
+        # velocity in the same channel makes the paper term fight the bias
+        # integrator and can freeze a gravity-related steady-state error.
+        paper_weight_dot[:, bias_adaptation_active] = 0.0
+        # Only the unit-valued constant basis is updated here.  Dividing this
+        # update by the energy of every Gaussian feature makes the static-bias
+        # learning rate depend on the number/density of unrelated RBF centers
+        # and can suppress gravity compensation by one to two orders of magnitude.
+        bias_weight_dot = -np.outer(
+            np.array([1.0] + [0.0] * (self.rbf_weights.shape[0] - 1)),
+            bias_gain * bias_signal,
+        )
+        bias_weight_dot[:, ~bias_adaptation_active] = 0.0
+        weight_dot = paper_weight_dot + bias_weight_dot
         if self.rbf_leak > 0.0:
             weight_dot -= self.rbf_leak * self.rbf_weights
 
@@ -598,7 +1077,15 @@ class SingleArmNTSMCRBFController:
             "features": features,
             "wrench": wrench,
             "wrench_unclipped": wrench_unclipped,
-            "adaptive_signal": adaptive_signal,
+            "adaptive_signal": bias_signal,
+            "paper_signal": paper_signal,
+            "bias_signal": bias_signal,
+            "paper_weight_dot": paper_weight_dot,
+            "bias_weight_dot": bias_weight_dot,
+            "feature_energy": feature_energy,
+            "bias_adaptation_active": bias_adaptation_active,
+            "dynamic_update_mask": dynamic_update_mask.copy(),
+            "normalized_activity": normalized_activity.copy(),
             "weight_dot": weight_dot,
         }
 
@@ -610,7 +1097,7 @@ class SingleArmNTSMCRBFController:
         pose_error_paper,
         twist_error_paper,
     ):
-        qpos = self.data.qpos[self.qpos_adrs]
+        qpos = self._wrap_to_pi(self.data.qpos[self.qpos_adrs])
         raw = np.concatenate([
             qpos,
             qvel,
@@ -624,12 +1111,40 @@ class SingleArmNTSMCRBFController:
     def _rbf_features(self, input_vec):
         diff = input_vec.reshape(1, -1) - self.rbf_centers
         dist_sq = np.einsum("ij,ij->i", diff, diff)
-        return np.exp(-dist_sq / (2.0 * self.rbf_width * self.rbf_width))
+        features = np.exp(-dist_sq / (2.0 * self.rbf_width * self.rbf_width))
+        # Gravity and other configuration-independent model errors must remain
+        # available when the trajectory moves away from the initial RBF region.
+        features[0] = 1.0
+        return features
 
     @staticmethod
     def _sig_power(value, power):
         value = np.asarray(value, dtype=np.float64)
         return np.sign(value) * np.power(np.abs(value), float(power))
+
+    @staticmethod
+    def _smooth_sig_power(value, power, boundary):
+        """Smooth ``sig(value)^power`` inside a per-axis boundary layer.
+
+        The exact fractional power is retained when a boundary is zero.  For a
+        positive boundary, ``x*(x^2+eps^2)^((power-1)/2)`` removes the infinite
+        small-signal slope of sub-linear powers while converging to the original
+        NTSMC term away from zero.
+        """
+        value = np.asarray(value, dtype=np.float64)
+        boundary = np.broadcast_to(np.asarray(boundary, dtype=np.float64), value.shape)
+        exact = SingleArmNTSMCRBFController._sig_power(value, power)
+        safe_boundary = np.where(boundary > 0.0, boundary, 1.0)
+        smoothed = value * np.power(
+            value * value + safe_boundary * safe_boundary,
+            0.5 * (float(power) - 1.0),
+        )
+        return np.where(boundary > 0.0, smoothed, exact)
+
+    @staticmethod
+    def _wrap_to_pi(value):
+        value = np.asarray(value, dtype=np.float64)
+        return (value + np.pi) % (2.0 * np.pi) - np.pi
 
     @staticmethod
     def _pose_error(target_pose, current_pose):

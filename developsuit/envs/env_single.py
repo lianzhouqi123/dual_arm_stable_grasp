@@ -311,6 +311,7 @@ class PiBotEnv:
 
     EEF_SITES = ("end_effector_left",)
     ARM_BASE_BODIES = ("arm_base_link_left",)
+    GRIPPER_ROOT_BODIES = ("base_gripper_left",)
     BASE_BODIES = ("base_link",)
     MOUNT_BODIES = ("arm_mount",)
     GRIPPER_TOUCH_SENSORS = (("gripper_left_1", "gripper_left_2"),)
@@ -385,6 +386,7 @@ class PiBotEnv:
                 xml_path=self.xml_path,
                 arm_root_body=self.ARM_BASE_BODIES[0],
                 joint_names=self.ARM_JOINTS,
+                fixed_body_subtrees=(self.GRIPPER_ROOT_BODIES[0],),
             ),
         )
         self.gripper_joint_ids = np.array([self._joint_id(self.GRIPPER_JOINT)], dtype=np.int32)
@@ -2002,7 +2004,7 @@ class PiBotEnv:
 
     @property
     def arm_mass_matrices(self) -> np.ndarray:
-        """Pinocchio arm inertia matrix with a leading robot dimension."""
+        """Pinocchio arm-plus-fixed-gripper inertia matrix."""
 
         return self.pinocchio_arm_dynamics[0].mass_matrix(self.arm_qpos_left)[None, :, :]
 

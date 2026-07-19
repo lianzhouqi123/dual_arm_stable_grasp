@@ -13,6 +13,7 @@ import mujoco.viewer
 from developsuit.controllers.impedance_arm_controller import SingleArmImpedanceTorqueController
 from developsuit.controllers.adaptive_softness_scheduler import AdaptiveSoftnessScheduler
 from developsuit.controllers.mobile_robot_controller import MobilePiBotController
+from developsuit.MPC import InternalForceMPC, InternalForceMPCConfig, NeighborPlan
 from developsuit.utils.load_distribution import solve_load_distribution_qp
 from developsuit.utils.pinocchio_dynamics import PinocchioArmDynamics
 from developsuit.utils.rm65_analytical_ik import rm65_analytical_ik_quat
@@ -386,6 +387,7 @@ class PiBotEnv:
 
     EEF_SITES = ("end_effector_left", "end_effector_left_2")
     ARM_BASE_BODIES = ("arm_base_link_left", "arm_base_link_left_2")
+    GRIPPER_ROOT_BODIES = ("base_gripper_left", "base_gripper_left_2")
     BASE_BODIES = ("base_link", "base_link_2")
     MOUNT_BODIES = ("arm_mount", "arm_mount_2")
     GRIPPER_TOUCH_SENSORS = (
@@ -448,6 +450,9 @@ class PiBotEnv:
             else 1
         )
         self._control_step_counter = 0
+        self._mpc_xi = np.zeros((2, 6), dtype=np.float64)
+        self._mpc_dxi = np.zeros((2, 6), dtype=np.float64)
+        self._mpc_step = 0
 
         self.joint_names = list(
             self.BASE1_JOINTS
@@ -481,10 +486,12 @@ class PiBotEnv:
                 xml_path=self.xml_path,
                 arm_root_body=arm_root_body,
                 joint_names=arm_joint_names,
+                fixed_body_subtrees=(gripper_root_body,),
             )
-            for arm_root_body, arm_joint_names in zip(
+            for arm_root_body, arm_joint_names, gripper_root_body in zip(
                 self.ARM_BASE_BODIES,
                 (self.ARM1_JOINTS, self.ARM2_JOINTS),
+                self.GRIPPER_ROOT_BODIES,
             )
         )
         self.gripper_joint_ids = np.array(
@@ -521,12 +528,17 @@ class PiBotEnv:
                 np.asarray(mount_stiffness[joint_ids], dtype=np.float64)
                 for joint_ids in self.mount_joint_ids
             ])
+        self.mount_prescription_damping = np.vstack([
+            np.asarray(self.model.dof_damping[dof_adrs], dtype=np.float64)
+            for dof_adrs in self.mount_dof_adrs
+        ])
 
         self.base_body_ids = np.array([self._body_id(name) for name in self.BASE_BODIES], dtype=np.int32)
         self.arm_base_body_ids = np.array([self._body_id(name) for name in self.ARM_BASE_BODIES], dtype=np.int32)
         self.mount_body_ids = np.array([self._body_id(name) for name in self.MOUNT_BODIES], dtype=np.int32)
         self.object_joint_id = self._joint_id(self.OBJECT_FREEJOINT)
         self.object_body_id = self._body_id(self.OBJECT_BODY)
+        self.object_subtree_body_ids = self._subtree_body_ids(self.object_body_id)
         self.eef_site_ids = np.array([self._site_id(name) for name in self.EEF_SITES], dtype=np.int32)
         self.gripper_site_ids = np.array(
             [[self._site_id(name) for name in site_names] for site_names in self.GRIPPER_SITES],
@@ -539,6 +551,15 @@ class PiBotEnv:
         self.eef_force_sensor_ids = np.array([self._sensor_id(name) for name in self.EEF_FORCE_SENSORS], dtype=np.int32)
         self.eef_torque_sensor_ids = np.array([self._sensor_id(name) for name in self.EEF_TORQUE_SENSORS], dtype=np.int32)
         self.eef_wrench_site_ids = np.array([self._site_id(name) for name in self.EEF_WRENCH_SITES], dtype=np.int32)
+        self.eef_wrench_body_ids = self.model.site_bodyid[self.eef_wrench_site_ids].astype(np.int32)
+        self.tool_subtree_body_ids = tuple(
+            self._subtree_body_ids(body_id) for body_id in self.eef_wrench_body_ids
+        )
+        self.tool_wrench_compensation_enabled = bool(
+            self.config.get("tool_wrench_compensation_enabled", True)
+        )
+        self._tool_wrench_cache_time = np.nan
+        self._tool_wrench_cache = np.zeros((self.NUM_ROBOTS, 6), dtype=np.float64)
         self.grasp_weld_eq_ids = np.array([self._equality_id(name) for name in self.GRASP_WELD_EQUALITIES], dtype=np.int32)
 
         kp = self._expand_gain("kp", default=6500.0)
@@ -574,6 +595,8 @@ class PiBotEnv:
         self.mount_disturbance_std = self._expand_mount_wrench("mount_disturbance_std", default=0.0)
         self.mount_disturbance = self.mount_disturbance_bias.copy()
         self.prescribed_mount_qpos = None
+        self.prescribed_mount_qvel = None
+        self.mount_prescription_mode = "tracking"
         self.gripper_force_controllers = [
             GripperForceImpedanceController(
                 timestep=self.timestep_control,
@@ -588,6 +611,7 @@ class PiBotEnv:
             )
             for robot_id in range(2)
         ]
+        self.internal_force_mpc_controllers = self._make_internal_force_mpc_controllers()
         self.impedance_arm_torque_controllers = [
             SingleArmImpedanceTorqueController(
                 model=self.model,
@@ -631,6 +655,7 @@ class PiBotEnv:
             "success": False,
             "message": "not solved yet",
         }
+        self.load_distribution_qp_solve_count = 0
         self._xr_observed = np.zeros((2, 7), dtype=np.float64)
         self._xir_hat = np.zeros((2, 7), dtype=np.float64)
         self.use_estimated_grasp_matrix_for_control = bool(
@@ -767,8 +792,12 @@ class PiBotEnv:
         self.internal_wrench_lpf_cutoff_hz = float(
             self.config.get("internal_wrench_lpf_cutoff_hz", 0.0)
         )
+        self.internal_wrench_lpf_order = int(self.config.get("internal_wrench_lpf_order", 1))
         if self.internal_wrench_lpf_cutoff_hz < 0.0:
             raise ValueError("internal_wrench_lpf_cutoff_hz must be >= 0")
+        if self.internal_wrench_lpf_order not in (1, 2):
+            raise ValueError("internal_wrench_lpf_order must be 1 or 2")
+        self._internal_wrench_lpf_stage1 = np.zeros((self.NUM_ROBOTS, 6), dtype=np.float64)
         self._internal_wrench_lpf = np.zeros((self.NUM_ROBOTS, 6), dtype=np.float64)
         self._internal_wrench_lpf_initialized = False
         self.adaptive_softness_scheduler = AdaptiveSoftnessScheduler(
@@ -803,6 +832,10 @@ class PiBotEnv:
             self.config.get("qs_object_parameter_estimation_enabled", True)
         )
         self.qs_wrench_lpf_alpha = float(self.config.get("qs_wrench_lpf_alpha", 0.05))
+        self.qs_motion_lpf_alpha = float(self.config.get("qs_motion_lpf_alpha", 0.02))
+        self.qs_force_only_com_estimation = bool(
+            self.config.get("qs_force_only_com_estimation", True)
+        )
         self.qs_vel_thresh = float(self.config.get("qs_vel_thresh", 0.02))
         self.qs_acc_thresh = float(self.config.get("qs_acc_thresh", 0.2))
         self.qs_omega_thresh = float(self.config.get("qs_omega_thresh", 0.05))
@@ -810,6 +843,9 @@ class PiBotEnv:
         self.qs_estimation_window_size = int(self.config.get("qs_estimation_window_size", 20))
         self.qs_clear_window_on_nonstatic = bool(
             self.config.get("qs_clear_window_on_nonstatic", True)
+        )
+        self.qs_freeze_after_first_update = bool(
+            self.config.get("qs_freeze_after_first_update", True)
         )
         self.mass_min = float(self.config.get("mass_min", 0.01))
         self.mass_max = float(self.config.get("mass_max", 100.0))
@@ -824,6 +860,8 @@ class PiBotEnv:
         ).reshape(3)
         if not 0.0 < self.qs_wrench_lpf_alpha <= 1.0:
             raise ValueError("qs_wrench_lpf_alpha must be in (0, 1]")
+        if not 0.0 < self.qs_motion_lpf_alpha <= 1.0:
+            raise ValueError("qs_motion_lpf_alpha must be in (0, 1]")
         if self.qs_estimation_window_size < 1:
             raise ValueError("qs_estimation_window_size must be >= 1")
         if self.mass_max < self.mass_min:
@@ -849,7 +887,19 @@ class PiBotEnv:
         self._qs_wrench_lpf = np.zeros(6, dtype=np.float64)
         self._qs_wrench_lpf_prev = np.zeros(6, dtype=np.float64)
         self._qs_wrench_lpf_initialized = False
+        self._qs_twist_lpf = np.zeros(6, dtype=np.float64)
+        self._qs_twist_lpf_initialized = False
         self._qs_prev_ref_twist = np.zeros(6, dtype=np.float64)
+        self._qs_grasp_ready_prev = False
+        self._qs_estimation_complete = False
+        self._qs_condition_failure_counts = {
+            "grasp_not_ready": 0,
+            "external_contact": 0,
+            "linear_velocity": 0,
+            "linear_acceleration": 0,
+            "angular_velocity": 0,
+            "wrench_step": 0,
+        }
         self._qs_last_estimation_info = {
             "enabled": self.qs_object_parameter_estimation_enabled,
             "is_quasi_static": False,
@@ -896,6 +946,8 @@ class PiBotEnv:
             gripper_controller.reset()
         for impedance_controller in self.internal_force_impedance_controllers:
             impedance_controller.reset()
+        for mpc_controller in self.internal_force_mpc_controllers:
+            mpc_controller.reset()
         for arm_torque_controller in self.impedance_arm_torque_controllers:
             arm_torque_controller.reset()
         self.internal_force_si_integral[:] = 0.0
@@ -904,7 +956,12 @@ class PiBotEnv:
         self.reset_adaptive_softness()
         self.mount_disturbance = self.mount_disturbance_bias.copy()
         self.prescribed_mount_qpos = None
+        self.prescribed_mount_qvel = None
+        self.mount_prescription_mode = "tracking"
         self._control_step_counter = 0
+        self._tool_wrench_cache_time = np.nan
+        self._tool_wrench_cache[:] = 0.0
+        self.load_distribution_qp_solve_count = 0
         self.set_grasp_welds(False, forward=False)
 
         mujoco.mj_forward(self.model, self.data)
@@ -918,15 +975,21 @@ class PiBotEnv:
         """Reset internal-force impedance state without resetting the simulation."""
         for impedance_controller in self.internal_force_impedance_controllers:
             impedance_controller.reset()
+        for mpc_controller in self.internal_force_mpc_controllers:
+            mpc_controller.reset()
         for arm_torque_controller in self.impedance_arm_torque_controllers:
             arm_torque_controller.reset()
         self.internal_force_si_integral[:] = 0.0
         self.internal_force_si[:] = 0.0
+        self._mpc_xi = np.zeros((2, 6), dtype=np.float64)
+        self._mpc_dxi = np.zeros((2, 6), dtype=np.float64)
+        self._mpc_step = 0
         self.reset_internal_wrench_filter()
         self.reset_adaptive_softness()
 
     def reset_internal_wrench_filter(self) -> None:
         """Reset the low-pass filter used before internal-force impedance."""
+        self._internal_wrench_lpf_stage1[:] = 0.0
         self._internal_wrench_lpf[:] = 0.0
         self._internal_wrench_lpf_initialized = False
 
@@ -953,15 +1016,25 @@ class PiBotEnv:
         """
         internal_wrench = self._coerce_robot_wrench(internal_wrench, "internal_wrench")
         if self.internal_wrench_lpf_cutoff_hz <= 0.0:
+            self._internal_wrench_lpf_stage1[:] = internal_wrench
             self._internal_wrench_lpf[:] = internal_wrench
             self._internal_wrench_lpf_initialized = False
             return internal_wrench.copy()
 
         alpha = self._internal_wrench_lpf_alpha()
         if not self._internal_wrench_lpf_initialized:
+            self._internal_wrench_lpf_stage1[:] = 0.0
             self._internal_wrench_lpf[:] = 0.0
             self._internal_wrench_lpf_initialized = True
-        self._internal_wrench_lpf += alpha * (internal_wrench - self._internal_wrench_lpf)
+        self._internal_wrench_lpf_stage1 += alpha * (
+            internal_wrench - self._internal_wrench_lpf_stage1
+        )
+        if self.internal_wrench_lpf_order == 1:
+            self._internal_wrench_lpf[:] = self._internal_wrench_lpf_stage1
+        else:
+            self._internal_wrench_lpf += alpha * (
+                self._internal_wrench_lpf_stage1 - self._internal_wrench_lpf
+            )
         return self._internal_wrench_lpf.copy()
 
     def update_adaptive_softness(
@@ -1077,12 +1150,35 @@ class PiBotEnv:
                 arm_impedance_info["arm_torque"] = residual_arm_torque.copy()
             module_info["arm"].update(arm_impedance_info)
             torque = self.data.ctrl[self.actuator_ids].copy()
+        if module_info["arm"].get("mode") == "mpc_internal_force_impedance":
+            arm_impedance_info = self.ctrl_mpc_internal_force_impedance(
+                desired_object_pose=module_info["arm"]["desired_object_pose"],
+                desired_object_twist=module_info["arm"]["desired_object_twist"],
+                desired_object_acc=module_info["arm"].get("desired_object_acc"),
+                desired_internal_wrench=module_info["arm"].get("desired_internal_wrench"),
+                use_si_feedback=module_info["arm"].get("use_si_feedback", True),
+                force_solve=module_info["arm"].get("force_mpc_solve", False),
+                desired_eef_pose=module_info["arm"].get("desired_eef_pose"),
+                desired_eef_twist=module_info["arm"].get("desired_eef_twist"),
+                desired_eef_acc=module_info["arm"].get("desired_eef_acc"),
+            )
+            residual_torque_scale = float(module_info["arm"].get("residual_torque_scale", 1.0))
+            residual_arm_torque = residual_torque_scale * arm_impedance_info["arm_torque"]
+            for robot_id, arm_actuator_ids in enumerate((self.arm1_actuator_ids, self.arm2_actuator_ids)):
+                self.data.ctrl[arm_actuator_ids] = residual_arm_torque[robot_id]
+            arm_impedance_info["raw_residual_arm_torque"] = arm_impedance_info["arm_torque"].copy()
+            arm_impedance_info["residual_arm_torque"] = residual_arm_torque.copy()
+            arm_impedance_info["residual_torque_scale"] = residual_torque_scale
+            arm_impedance_info["arm_torque"] = residual_arm_torque.copy()
+            module_info["arm"].update(arm_impedance_info)
+            torque = self.data.ctrl[self.actuator_ids].copy()
         if module_info["arm"].get("mode") == "eef_torque":
             arm_tracking_info = self.ctrl_eef_torque_tracking(
                 desired_eef_pose=module_info["arm"]["desired_eef_pose"],
                 desired_eef_twist=module_info["arm"]["desired_eef_twist"],
                 desired_eef_acc=module_info["arm"].get("desired_eef_acc"),
                 softness_alpha=module_info["arm"].get("softness_alpha"),
+                rbf_update_enabled=module_info["arm"].get("rbf_update_enabled", True),
             )
             module_info["arm"].update(arm_tracking_info)
             torque = self.data.ctrl[self.actuator_ids].copy()
@@ -1190,6 +1286,36 @@ class PiBotEnv:
                 "residual_torque_scale": float(arm_command.get("residual_torque_scale", 1.0)),
                 "use_si_feedback": bool(arm_command.get("use_si_feedback", True)),
             }
+        if mode in ("mpc_internal_force_impedance", "mpc"):
+            desired_object_pose = self._coerce_object_pose_command(
+                arm_command.get("desired_object_pose", arm_command.get("target")),
+                "arm.desired_object_pose",
+            )
+            desired_object_twist = self._coerce_object_twist_command(
+                arm_command.get("desired_object_twist", arm_command.get("velocity", np.zeros(6))),
+                "arm.desired_object_twist",
+            )
+            desired_object_acc = self._coerce_object_twist_command(
+                arm_command.get("desired_object_acc", np.zeros(6)),
+                "arm.desired_object_acc",
+            )
+            desired_internal_wrench = arm_command.get("desired_internal_wrench")
+            if desired_internal_wrench is not None:
+                desired_internal_wrench = self._coerce_robot_wrench(desired_internal_wrench, "arm.desired_internal_wrench")
+            return {
+                "mode": "mpc_internal_force_impedance",
+                "desired_object_pose": desired_object_pose.copy(),
+                "desired_object_twist": desired_object_twist.copy(),
+                "desired_object_acc": desired_object_acc.copy(),
+                "desired_internal_wrench": None if desired_internal_wrench is None else desired_internal_wrench.copy(),
+                "use_joint_hold_baseline": bool(arm_command.get("use_joint_hold_baseline", False)),
+                "residual_torque_scale": float(arm_command.get("residual_torque_scale", 1.0)),
+                "use_si_feedback": bool(arm_command.get("use_si_feedback", True)),
+                "force_mpc_solve": bool(arm_command.get("force_mpc_solve", False)),
+                "desired_eef_pose": None if arm_command.get("desired_eef_pose") is None else self._coerce_robot_pose(arm_command["desired_eef_pose"], "arm.desired_eef_pose").copy(),
+                "desired_eef_twist": None if arm_command.get("desired_eef_twist") is None else self._coerce_robot_twist(arm_command["desired_eef_twist"], "arm.desired_eef_twist").copy(),
+                "desired_eef_acc": None if arm_command.get("desired_eef_acc") is None else self._coerce_robot_twist(arm_command["desired_eef_acc"], "arm.desired_eef_acc").copy(),
+            }
         if mode == "eef_torque":
             desired_eef_pose = self._coerce_robot_pose(
                 arm_command.get("desired_eef_pose", arm_command.get("target")),
@@ -1212,6 +1338,7 @@ class PiBotEnv:
                 "desired_eef_twist": desired_eef_twist.copy(),
                 "desired_eef_acc": desired_eef_acc.copy(),
                 "softness_alpha": None if softness_alpha is None else softness_alpha.copy(),
+                "rbf_update_enabled": bool(arm_command.get("rbf_update_enabled", True)),
             }
         raise ValueError(f"unsupported arm control mode: {mode}")
 
@@ -1495,12 +1622,159 @@ class PiBotEnv:
             "robots": per_robot,
         }
 
+    def ctrl_mpc_internal_force_impedance(
+        self,
+        desired_object_pose: Sequence[float],
+        desired_object_twist: Sequence[float],
+        desired_object_acc: Optional[Sequence[float]] = None,
+        desired_internal_wrench: Optional[Sequence[float]] = None,
+        use_si_feedback: bool = True,
+        force_solve: bool = False,
+        desired_eef_pose: Optional[Sequence[float]] = None,
+        desired_eef_twist: Optional[Sequence[float]] = None,
+        desired_eef_acc: Optional[Sequence[float]] = None,
+    ) -> Dict:
+        """MPC-tuned variant of :meth:`ctrl_internal_force_impedance`.
+
+        The high-rate NTSMC controller is unchanged.  At configured MPC update
+        instants, each local instance predicts its own impedance response using
+        the last neighbor plan, applies only the first ``omega/zeta`` move as
+        ``K=M*omega**2`` and ``B=2*M*zeta*omega``, and publishes its new plan.
+        """
+        desired_object_pose = self._coerce_object_pose_command(desired_object_pose, "desired_object_pose")
+        desired_object_twist = self._coerce_object_twist_command(desired_object_twist, "desired_object_twist")
+        desired_object_acc = self._coerce_object_twist_command(
+            np.zeros(6) if desired_object_acc is None else desired_object_acc,
+            "desired_object_acc",
+        )
+        desired_by_robot = [None, None] if desired_internal_wrench is None else self._coerce_robot_wrench(desired_internal_wrench, "desired_internal_wrench")
+        if desired_eef_pose is None or desired_eef_twist is None or desired_eef_acc is None:
+            desired_eef_pose, desired_eef_twist, desired_eef_acc = self._desired_eef_from_object_reference(
+                desired_object_pose, desired_object_twist, desired_object_acc,
+            )
+        else:
+            desired_eef_pose = self._coerce_robot_pose(desired_eef_pose, "desired_eef_pose")
+            desired_eef_twist = self._coerce_robot_twist(desired_eef_twist, "desired_eef_twist")
+            desired_eef_acc = self._coerce_robot_twist(desired_eef_acc, "desired_eef_acc")
+        raw_internal_wrench = self.active_internal_wrench_ee_world
+        internal_wrench = self.filter_internal_wrench_for_impedance(raw_internal_wrench)
+        now = float(self.data.time)
+        eef_poses = self.eef_pose
+        # Explicit grasp geometry lets each MPC reconstruct and fuse an object
+        # trajectory from local and neighbor EEF predictions.
+        for robot_id, mpc in enumerate(self.internal_force_mpc_controllers):
+            mpc.set_grasp_pose_object(mpc.relative_pose(self.xr_real, eef_poses[robot_id]))
+        x_c_poses, dx_c_values, ddx_c_values, mpc_states = [], [], [], []
+        if not hasattr(self, "_mpc_xi"):
+            self._mpc_xi = np.zeros((2, 6), dtype=np.float64)
+            self._mpc_dxi = np.zeros((2, 6), dtype=np.float64)
+            self._mpc_step = 0
+        solve_now = force_solve or self._mpc_step % self.internal_force_mpc_controllers[0].config.update_period == 0
+        emergency = any(
+            np.any(np.abs(internal_wrench[i]) >= self.internal_force_mpc_controllers[i].config.emergency_force_limit)
+            for i in range(2)
+        )
+        if emergency:
+            solve_now = False
+            for mpc in self.internal_force_mpc_controllers:
+                mpc.last_status = "emergency_hold"
+        # Freeze both incoming plans before either local solve.  This is the
+        # non-iterative distributed contract: each arm sees the previous
+        # communication round, never the other arm's result from this round.
+        incoming_plans = [mpc.neighbor_plan for mpc in self.internal_force_mpc_controllers]
+        solved_results = [None, None]
+        for robot_id in range(2):
+            impedance = self.internal_force_impedance_controllers[robot_id]
+            mpc = self.internal_force_mpc_controllers[robot_id]
+            if impedance.x_c_pose is None:
+                impedance.reset(x_c_pose=desired_eef_pose[robot_id], dx_c=desired_eef_twist[robot_id])
+            # Anchor the reduced MPC state to the actual impedance reference at
+            # every solve.  This prevents prediction drift when NTSMC tracking
+            # or pose limits alter the applied reference.
+            self._mpc_xi[robot_id] = self._pose_delta_world(
+                impedance.x_c_pose, desired_eef_pose[robot_id]
+            )
+            self._mpc_dxi[robot_id] = impedance.dx_c - desired_eef_twist[robot_id]
+            if solve_now:
+                n = mpc.config.horizon
+                nominal_pose = np.repeat(desired_eef_pose[robot_id][None, :], n + 1, axis=0)
+                nominal_twist = np.repeat(desired_eef_twist[robot_id][None, :], n + 1, axis=0)
+                mpc.set_neighbor_plan(incoming_plans[robot_id])
+                try:
+                    result = mpc.solve(
+                        nominal_pose, nominal_twist, self._mpc_xi[robot_id], self._mpc_dxi[robot_id],
+                        internal_wrench[robot_id], timestamp=now,
+                        desired_internal_wrench=None if desired_by_robot[robot_id] is None else desired_by_robot[robot_id],
+                    )
+                except Exception as exc:
+                    # Preserve the last valid impedance parameters and keep the
+                    # bottom control loop alive when a solve backend fails.
+                    mpc.last_status = f"fallback:{type(exc).__name__}"
+                    mpc.last_solve_time = 0.0
+                    result = mpc.fallback_result(
+                        nominal_pose, nominal_twist, self._mpc_xi[robot_id], self._mpc_dxi[robot_id],
+                        internal_wrench[robot_id],
+                        None if desired_by_robot[robot_id] is None else desired_by_robot[robot_id],
+                    )
+                impedance.stiffness = mpc.config.mass * mpc.omega ** 2
+                impedance.damping = 2.0 * mpc.config.mass * mpc.zeta * mpc.omega
+                solved_results[robot_id] = result
+                mpc_states.append(mpc.state() | {"prediction": result})
+            else:
+                mpc_states.append(mpc.state())
+            desired_wrench = None if desired_by_robot[robot_id] is None else desired_by_robot[robot_id]
+            x_c = impedance.update(
+                x_ed_pose=desired_eef_pose[robot_id], internal_wrench=internal_wrench[robot_id],
+                desired_internal_wrench=desired_wrench, dx_ed=desired_eef_twist[robot_id], ddx_ed=desired_eef_acc[robot_id],
+            )
+            x_c_poses.append(x_c); dx_c_values.append(impedance.dx_c.copy()); ddx_c_values.append(impedance.ddx_c.copy())
+        if solve_now:
+            for robot_id, result in enumerate(solved_results):
+                self.internal_force_mpc_controllers[1 - robot_id].set_neighbor_plan(
+                    self.internal_force_mpc_controllers[robot_id].plan(result, timestamp=now)
+                )
+        self._mpc_step += 1
+        x_c_poses = np.vstack(x_c_poses); dx_c_values = np.vstack(dx_c_values); ddx_c_values = np.vstack(ddx_c_values)
+        tracking_errors = np.vstack([self._pose_delta_world(eef_poses[i], x_c_poses[i]) for i in range(2)])
+        coupling_integrands = np.zeros((2, 6), dtype=np.float64)
+        for i, j in ((0, 1), (1, 0)):
+            coupling_integrands[i] = self.internal_force_coupling_gain[i] * (
+                self._pose_delta_world(x_c_poses[i], x_c_poses[j]) - self._pose_delta_world(desired_eef_pose[i], desired_eef_pose[j])
+            )
+        self.internal_force_si_integral += coupling_integrands * self.timestep_control
+        self.internal_force_si = tracking_errors + self.internal_force_si_integral
+        arm_torques, per_robot = [], {}
+        for robot_id in range(2):
+            arm_torque = self._run_arm_tracking_controller(
+                self.impedance_arm_torque_controllers[robot_id],
+                x_c_pose_world=x_c_poses[robot_id], dx_c_world=dx_c_values[robot_id], ddx_c_world=ddx_c_values[robot_id],
+                si_world=self.internal_force_si[robot_id] if use_si_feedback else None,
+                internal_wrench_world=internal_wrench[robot_id],
+            )
+            arm_torques.append(arm_torque)
+            per_robot[f"robot_{robot_id + 1}"] = {
+                "desired_eef_pose": desired_eef_pose[robot_id].copy(), "internal_wrench": internal_wrench[robot_id].copy(),
+                "x_c_pose": x_c_poses[robot_id].copy(), "dx_c": dx_c_values[robot_id].copy(), "ddx_c": ddx_c_values[robot_id].copy(),
+                "mpc": mpc_states[robot_id], "arm_torque": arm_torque.copy(),
+                "impedance_state": self.internal_force_impedance_controllers[robot_id].state(),
+                "arm_tracking_state": dict(self.impedance_arm_torque_controllers[robot_id].last_info),
+            }
+        return {
+            "desired_object_pose": desired_object_pose.copy(), "desired_eef_pose": desired_eef_pose.copy(),
+            "desired_eef_twist": desired_eef_twist.copy(), "desired_eef_acc": desired_eef_acc.copy(),
+            "raw_internal_wrench": raw_internal_wrench.copy(), "internal_wrench": internal_wrench.copy(),
+            "x_c_pose": x_c_poses.copy(), "dx_c": dx_c_values.copy(), "ddx_c": ddx_c_values.copy(),
+            "varsigma": tracking_errors.copy(), "si": self.internal_force_si.copy(), "arm_torque": np.vstack(arm_torques),
+            "mpc": mpc_states, "robots": per_robot, "use_si_feedback": bool(use_si_feedback),
+        }
+
     def ctrl_eef_torque_tracking(
         self,
         desired_eef_pose: Sequence[float],
         desired_eef_twist: Sequence[float],
         desired_eef_acc: Optional[Sequence[float]] = None,
         softness_alpha: Optional[Sequence[float]] = None,
+        rbf_update_enabled: bool = True,
     ) -> Dict:
         """直接用世界系双末端参考调用当前机械臂力矩控制器。
 
@@ -1544,6 +1818,7 @@ class PiBotEnv:
                 si_world=self.internal_force_si[robot_id],
                 internal_wrench_world=internal_wrench[robot_id],
                 paper_preview_si_world=self.internal_force_si[robot_id],
+                rbf_update_enabled=rbf_update_enabled,
             )
             arm_torques.append(arm_torque)
             per_robot[f"robot_{robot_id + 1}"] = {
@@ -1587,6 +1862,13 @@ class PiBotEnv:
             "arm_torque": arm_torques.copy(),
             "robots": per_robot,
         }
+
+    def freeze_rbf_compensation_as_bias(self) -> np.ndarray:
+        outputs = []
+        for controller in self.impedance_arm_torque_controllers:
+            freeze = getattr(controller, "freeze_rbf_compensation_as_bias", None)
+            outputs.append(np.zeros(6) if freeze is None else freeze())
+        return np.vstack(outputs)
 
     def _compute_gripper_force_impedance(
         self,
@@ -1801,12 +2083,42 @@ class PiBotEnv:
         mount_qpos = self._coerce_mount_qpos(qpos)
         self._write_mount_qpos(mount_qpos, zero_velocity=zero_velocity)
         self.prescribed_mount_qpos = mount_qpos.copy() if prescribe else None
+        self.prescribed_mount_qvel = None
+        self.mount_prescription_mode = "tracking"
+        if forward:
+            mujoco.mj_forward(self.model, self.data)
+
+    def set_mount_suspension_reference(
+        self,
+        qpos: Sequence[float],
+        qvel: Optional[Sequence[float]] = None,
+        forward: bool = False,
+    ) -> None:
+        """Excite the compliant mounts through their suspension base motion.
+
+        Unlike :meth:`set_mount_qpos`, this method never overwrites the actual
+        mount state.  ``qpos`` and ``qvel`` describe the displacement and
+        velocity of the suspension base (for example, a filtered road profile).
+        MuJoCo then integrates the mount motion from its mass, native joint
+        stiffness and damping.
+        """
+        mount_qpos = self._coerce_mount_qpos(qpos)
+        mount_qvel = (
+            np.zeros_like(mount_qpos)
+            if qvel is None
+            else self._coerce_mount_qpos(qvel)
+        )
+        self.prescribed_mount_qpos = mount_qpos.copy()
+        self.prescribed_mount_qvel = mount_qvel.copy()
+        self.mount_prescription_mode = "suspension_base"
         if forward:
             mujoco.mj_forward(self.model, self.data)
 
     def clear_mount_qpos_prescription(self, forward: bool = True) -> None:
         """Stop applying the soft arm-mount qpos reference during physics steps."""
         self.prescribed_mount_qpos = None
+        self.prescribed_mount_qvel = None
+        self.mount_prescription_mode = "tracking"
         if forward:
             mujoco.mj_forward(self.model, self.data)
 
@@ -2055,7 +2367,13 @@ class PiBotEnv:
         self._qs_wrench_lpf[:] = 0.0
         self._qs_wrench_lpf_prev[:] = 0.0
         self._qs_wrench_lpf_initialized = False
+        self._qs_twist_lpf[:] = 0.0
+        self._qs_twist_lpf_initialized = False
         self._qs_prev_ref_twist = self.dxr_real.copy()
+        self._qs_grasp_ready_prev = False
+        self._qs_estimation_complete = False
+        for condition in self._qs_condition_failure_counts:
+            self._qs_condition_failure_counts[condition] = 0
         self._qs_last_estimation_info = {
             "enabled": self.qs_object_parameter_estimation_enabled,
             "is_quasi_static": False,
@@ -2072,55 +2390,123 @@ class PiBotEnv:
             "window_size": 0,
             "clear_window_on_nonstatic": self.qs_clear_window_on_nonstatic,
             "window_cleared": False,
+            "condition_ok": {
+                "grasp_ready": False,
+                "external_contact_free": False,
+                "linear_velocity": False,
+                "linear_acceleration": False,
+                "angular_velocity": False,
+                "wrench_step": False,
+            },
+            "condition_failure_counts": dict(self._qs_condition_failure_counts),
+            "estimation_complete": self._qs_estimation_complete,
         }
 
     def update_quasi_static_object_parameter_estimator(self) -> Dict[str, object]:
         """Maintain quasi-static estimates of object mass and COM offset.
 
-        This diagnostic estimator is deliberately not used by control.  It
-        uses the active local grasp blocks, so the same true/estimated ``G_i``
-        selection as control is respected.
+        It uses the active local grasp blocks, so the same true/estimated
+        ``G_i`` selection as control is respected.  The estimate can feed QP
+        load allocation when configured.
         """
         G_blocks = self.active_grasp_matrix_blocks_world
-        F_ee_meas_world = self.eef_wrench_at_eef_world.copy()
+        F_ee_sensor_world = self.eef_wrench_at_eef_world.copy()
+        F_tool_world = self.tool_dynamics_wrench_at_eef_world
+        F_ee_meas_world = self.eef_contact_wrench_at_eef_world
+        F_ee_estimation_world = F_ee_meas_world.copy()
+        if self.qs_force_only_com_estimation:
+            F_ee_estimation_world[:, 3:6] = 0.0
         F_ref_meas_world = np.vstack([
-            G_blocks[robot_id] @ F_ee_meas_world[robot_id]
+            G_blocks[robot_id] @ F_ee_estimation_world[robot_id]
             for robot_id in range(self.NUM_ROBOTS)
         ])
         W_ref_meas_world = np.sum(F_ref_meas_world, axis=0)
+        W_ref_full_world = np.sum(np.vstack([
+            G_blocks[robot_id] @ F_ee_meas_world[robot_id]
+            for robot_id in range(self.NUM_ROBOTS)
+        ]), axis=0)
 
-        if not self._qs_wrench_lpf_initialized:
+        grasp_ready = bool(np.all(self.grasp_weld_active.astype(bool)))
+        external_contacts = self.object_external_contacts
+        external_contact_free = len(external_contacts) == 0
+        if not grasp_ready:
+            self._qs_wrench_lpf_initialized = False
+            self._qs_twist_lpf_initialized = False
+        elif not self._qs_grasp_ready_prev:
             self._qs_wrench_lpf = W_ref_meas_world.copy()
             self._qs_wrench_lpf_prev = W_ref_meas_world.copy()
             self._qs_wrench_lpf_initialized = True
-        else:
+            self._qs_twist_lpf = self.dxr_real.copy()
+            self._qs_prev_ref_twist = self._qs_twist_lpf.copy()
+            self._qs_twist_lpf_initialized = True
+        self._qs_grasp_ready_prev = grasp_ready
+
+        if grasp_ready and not self._qs_wrench_lpf_initialized:
+            self._qs_wrench_lpf = W_ref_meas_world.copy()
+            self._qs_wrench_lpf_prev = W_ref_meas_world.copy()
+            self._qs_wrench_lpf_initialized = True
+        elif grasp_ready:
             self._qs_wrench_lpf_prev = self._qs_wrench_lpf.copy()
             alpha = self.qs_wrench_lpf_alpha
             self._qs_wrench_lpf = alpha * W_ref_meas_world + (1.0 - alpha) * self._qs_wrench_lpf
 
-        ref_twist = self.dxr_real
+        ref_twist_raw = self.dxr_real
+        if grasp_ready and not self._qs_twist_lpf_initialized:
+            self._qs_twist_lpf = ref_twist_raw.copy()
+            self._qs_prev_ref_twist = ref_twist_raw.copy()
+            self._qs_twist_lpf_initialized = True
+        elif grasp_ready:
+            alpha_motion = self.qs_motion_lpf_alpha
+            self._qs_twist_lpf = (
+                alpha_motion * ref_twist_raw
+                + (1.0 - alpha_motion) * self._qs_twist_lpf
+            )
+        ref_twist = self._qs_twist_lpf.copy() if grasp_ready else ref_twist_raw.copy()
         v_ref = ref_twist[:3].copy()
         omega_ref = ref_twist[3:6].copy()
         a_ref = (v_ref - self._qs_prev_ref_twist[:3]) / max(self.timestep_control, 1e-12)
         self._qs_prev_ref_twist = ref_twist.copy()
 
         wrench_rate_norm = float(np.linalg.norm(self._qs_wrench_lpf - self._qs_wrench_lpf_prev))
-        is_quasi_static = (
-            np.linalg.norm(v_ref) < self.qs_vel_thresh
-            and np.linalg.norm(a_ref) < self.qs_acc_thresh
-            and np.linalg.norm(omega_ref) < self.qs_omega_thresh
-            and wrench_rate_norm < self.qs_wrench_rate_thresh
-        )
+        condition_values = {
+            "linear_velocity": float(np.linalg.norm(v_ref)),
+            "linear_acceleration": float(np.linalg.norm(a_ref)),
+            "angular_velocity": float(np.linalg.norm(omega_ref)),
+            "wrench_step": wrench_rate_norm,
+        }
+        condition_ok = {
+            "grasp_ready": grasp_ready,
+            "external_contact_free": external_contact_free,
+            "linear_velocity": condition_values["linear_velocity"] < self.qs_vel_thresh,
+            "linear_acceleration": condition_values["linear_acceleration"] < self.qs_acc_thresh,
+            "angular_velocity": condition_values["angular_velocity"] < self.qs_omega_thresh,
+            "wrench_step": condition_values["wrench_step"] < self.qs_wrench_rate_thresh,
+        }
+        is_quasi_static = bool(all(condition_ok.values()))
+        if not grasp_ready:
+            self._qs_condition_failure_counts["grasp_not_ready"] += 1
+        if grasp_ready and not external_contact_free:
+            self._qs_condition_failure_counts["external_contact"] += 1
+        for condition in ("linear_velocity", "linear_acceleration", "angular_velocity", "wrench_step"):
+            if grasp_ready and not condition_ok[condition]:
+                self._qs_condition_failure_counts[condition] += 1
 
         info = {
             "enabled": self.qs_object_parameter_estimation_enabled,
             "is_quasi_static": bool(is_quasi_static),
             "updated": False,
             "message": "",
+            "F_ee_sensor_world": F_ee_sensor_world.copy(),
+            "F_tool_world": F_tool_world.copy(),
             "F_ee_meas_world": F_ee_meas_world.copy(),
+            "F_ee_estimation_world": F_ee_estimation_world.copy(),
             "F_ref_meas_world": F_ref_meas_world.copy(),
             "W_ref_meas_world": W_ref_meas_world.copy(),
+            "W_ref_full_world": W_ref_full_world.copy(),
+            "force_only_com_estimation": self.qs_force_only_com_estimation,
             "W_ref_lpf": self._qs_wrench_lpf.copy(),
+            "ref_twist_raw": ref_twist_raw.copy(),
+            "ref_twist_lpf": ref_twist.copy(),
             "v_ref": v_ref,
             "a_ref": a_ref,
             "omega_ref": omega_ref,
@@ -2130,10 +2516,27 @@ class PiBotEnv:
             "window_size": len(self._qs_mass_window),
             "clear_window_on_nonstatic": self.qs_clear_window_on_nonstatic,
             "window_cleared": False,
+            "condition_values": condition_values,
+            "condition_ok": condition_ok,
+            "condition_failure_counts": dict(self._qs_condition_failure_counts),
+            "external_contacts": external_contacts,
         }
 
         if not self.qs_object_parameter_estimation_enabled:
             info["message"] = "disabled"
+            self._qs_last_estimation_info = info
+            return info
+        if self._qs_estimation_complete:
+            info["message"] = "frozen after first completed estimate"
+            self._qs_last_estimation_info = info
+            return info
+        if not grasp_ready:
+            window_had_samples = bool(self._qs_mass_window or self._qs_com_window)
+            self._qs_mass_window.clear()
+            self._qs_com_window.clear()
+            info["window_size"] = 0
+            info["window_cleared"] = window_had_samples
+            info["message"] = "grasp welds not closed; estimate frozen"
             self._qs_last_estimation_info = info
             return info
         if not is_quasi_static:
@@ -2143,10 +2546,15 @@ class PiBotEnv:
                 self._qs_com_window.clear()
                 info["window_size"] = 0
                 info["window_cleared"] = window_had_samples
+                failed_conditions = [
+                    name for name, passed in condition_ok.items()
+                    if name != "grasp_ready" and not passed
+                ]
+                reason = ",".join(failed_conditions)
                 info["message"] = (
-                    "not quasi-static; window cleared and estimate frozen"
+                    f"not quasi-static ({reason}); window cleared and estimate frozen"
                     if window_had_samples
-                    else "not quasi-static; estimate frozen"
+                    else f"not quasi-static ({reason}); estimate frozen"
                 )
             else:
                 info["message"] = "not quasi-static; estimate frozen"
@@ -2199,6 +2607,7 @@ class PiBotEnv:
             )
             info["updated"] = True
             info["message"] = "updated from quasi-static median window"
+            self._qs_estimation_complete = self.qs_freeze_after_first_update
         else:
             info["message"] = "sample accepted; waiting for full window"
 
@@ -2221,8 +2630,23 @@ class PiBotEnv:
         """
         for robot_id in self._coerce_robot_ids(robot_ids):
             self.data.eq_active[self.grasp_weld_eq_ids[robot_id]] = int(active)
+        self._tool_wrench_cache_time = np.nan
         if forward:
             mujoco.mj_forward(self.model, self.data)
+
+    def set_grasp_weld_torque_scale(self, value: float, forward: bool = True) -> None:
+        """Set the rotational residual scale of both grasp weld equalities."""
+        value = float(value)
+        if not np.isfinite(value) or value <= 0.0:
+            raise ValueError("grasp weld torque scale must be finite and > 0")
+        self.model.eq_data[self.grasp_weld_eq_ids, 10] = value
+        self._tool_wrench_cache_time = np.nan
+        if forward:
+            mujoco.mj_forward(self.model, self.data)
+
+    @property
+    def grasp_weld_torque_scale(self) -> np.ndarray:
+        return self.model.eq_data[self.grasp_weld_eq_ids, 10].copy()
 
     def set_terrain_collision_mode(self, mode: str, forward: bool = True) -> None:
         """Switch between hfield contact and a hidden flat contact plane.
@@ -2347,12 +2771,28 @@ class PiBotEnv:
             self.data.xfrc_applied[body_id, :] = wrench[row]
 
     def _apply_prescribed_mount_qpos(self) -> None:
-        """Shift the mount spring equilibrium toward the prescribed qpos."""
+        """Apply either legacy tracking or physical suspension-base excitation."""
         if self.prescribed_mount_qpos is None:
             return
+        if getattr(self, "mount_prescription_mode", "tracking") == "suspension_base":
+            reference_velocity = (
+                np.zeros_like(self.prescribed_mount_qpos)
+                if getattr(self, "prescribed_mount_qvel", None) is None
+                else self.prescribed_mount_qvel
+            )
+            for row, dof_adrs in enumerate(self.mount_dof_adrs):
+                self.data.qfrc_applied[dof_adrs] += (
+                    self.mount_prescription_stiffness[row]
+                    * (self.prescribed_mount_qpos[row] - self.mount_qpos_ref[row])
+                    + self.mount_prescription_damping[row] * reference_velocity[row]
+                )
+            return
+
+        current_mount_qpos = self.mount_qpos
         for row, dof_adrs in enumerate(self.mount_dof_adrs):
             self.data.qfrc_applied[dof_adrs] += (
-                self.mount_prescription_stiffness[row] * (self.prescribed_mount_qpos[row] - self.mount_qpos_ref[row])
+                self.mount_prescription_stiffness[row]
+                * (self.prescribed_mount_qpos[row] - current_mount_qpos[row])
             )
 
     def _expand_gain(self, key: str, default: Sequence[float]) -> np.ndarray:
@@ -2480,6 +2920,38 @@ class PiBotEnv:
         if isinstance(config, (list, tuple)):
             return dict(config[robot_id])
         return dict(config)
+
+    def _make_internal_force_mpc_controllers(self):
+        config = self.config.get("internal_force_mpc", {})
+        if isinstance(config, (list, tuple)):
+            configs = [dict(config[i]) for i in range(2)]
+        else:
+            configs = [dict(config), dict(config)]
+        controllers = []
+        for robot_id in range(2):
+            mpc_config = dict(configs[robot_id])
+            impedance = self.internal_force_impedance_controllers[robot_id]
+            mass = np.asarray(mpc_config.pop("mass", impedance.mass), dtype=np.float64)
+            if "omega_nominal" not in mpc_config:
+                mpc_config["omega_nominal"] = np.sqrt(impedance.hard_stiffness / mass)
+            if "zeta_nominal" not in mpc_config:
+                mpc_config["zeta_nominal"] = impedance.hard_damping / (2.0 * np.sqrt(mass * impedance.hard_stiffness))
+            mpc_config.setdefault("dt", self.timestep_control)
+            mpc_config["mass"] = mass
+            controllers.append(InternalForceMPC(InternalForceMPCConfig(**mpc_config)))
+        return controllers
+
+    def set_mpc_neighbor_plan(self, robot_id: int, plan: Optional[NeighborPlan]) -> None:
+        """Deliver a previously serialized neighbor plan without blocking control."""
+        robot_id = int(robot_id)
+        if robot_id not in (0, 1):
+            raise ValueError("robot_id must be 0 or 1")
+        if plan is not None and not isinstance(plan, NeighborPlan):
+            raise TypeError("plan must be NeighborPlan or None")
+        self.internal_force_mpc_controllers[robot_id].set_neighbor_plan(plan)
+
+    def mpc_state(self) -> Tuple[Dict, Dict]:
+        return tuple(controller.state() for controller in self.internal_force_mpc_controllers)
 
     def _impedance_arm_controller_config(self, robot_id: int) -> Dict:
         config = self.config.get("impedance_arm_controller", {})
@@ -2703,6 +3175,18 @@ class PiBotEnv:
 
     def _body_id(self, name: str) -> int:
         return self._name_id(mujoco.mjtObj.mjOBJ_BODY, name)
+
+    def _subtree_body_ids(self, root_body_id: int) -> np.ndarray:
+        """Return the root body and all descendants below a wrist sensor cut."""
+        root_body_id = int(root_body_id)
+        body_ids = []
+        for body_id in range(1, self.model.nbody):
+            ancestor = body_id
+            while ancestor != 0 and ancestor != root_body_id:
+                ancestor = int(self.model.body_parentid[ancestor])
+            if ancestor == root_body_id:
+                body_ids.append(body_id)
+        return np.asarray(body_ids, dtype=np.int32)
     
     @property
     def num_actions(self) -> int:
@@ -2771,12 +3255,13 @@ class PiBotEnv:
 
     @property
     def eef_wrench_at_eef_world(self) -> np.ndarray:
-        """Return wrist F/T sensor wrench shifted to the end-effector site.
+        """Return raw wrist F/T sensor wrench shifted to the end-effector site.
 
         The returned wrench is still expressed in the world frame and ordered as
         ``[Fx, Fy, Fz, Tx, Ty, Tz]``.  The force is unchanged by the point
         shift; the torque is translated from the wrench sensor site to the EEF
-        site using ``tau_eef = tau_sensor + (p_sensor - p_eef) x force``.
+        site using ``tau_eef = tau_sensor + (p_sensor - p_eef) x force``.  It
+        still contains the dynamics of every body below the wrist sensor.
         """
         wrench_world = self.eef_wrench_world
         wrench_site_pos = self.data.site_xpos[self.eef_wrench_site_ids].copy()
@@ -2792,6 +3277,129 @@ class PiBotEnv:
         return np.vstack(wrench_at_eef)
 
     @property
+    def tool_subtree_mass(self) -> np.ndarray:
+        """Total modeled mass below each wrist F/T sensor, including its body."""
+        return np.asarray([
+            float(np.sum(self.model.body_mass[body_ids]))
+            for body_ids in self.tool_subtree_body_ids
+        ], dtype=np.float64)
+
+    @property
+    def tool_subtree_com_world(self) -> np.ndarray:
+        """Current model-based COM of each wrist-sensor subtree in world frame."""
+        com_values = []
+        for body_ids in self.tool_subtree_body_ids:
+            masses = self.model.body_mass[body_ids]
+            total_mass = float(np.sum(masses))
+            if total_mass <= 0.0:
+                com_values.append(np.zeros(3, dtype=np.float64))
+            else:
+                com_values.append(np.sum(masses[:, None] * self.data.xipos[body_ids], axis=0) / total_mass)
+        return np.vstack(com_values)
+
+    @property
+    def tool_dynamics_wrench_at_eef_world(self) -> np.ndarray:
+        """Modeled wrench needed to accelerate and support each tool subtree.
+
+        MuJoCo's object acceleration uses its RNE computation frame and already
+        includes the gravity base acceleration.  Summing each body's inertial
+        force and Euler wrench therefore predicts the no-contact wrist wrench.
+        The result is expressed at the EEF site in world coordinates.
+        """
+        current_time = float(self.data.time)
+        if current_time == self._tool_wrench_cache_time:
+            return self._tool_wrench_cache.copy()
+
+        tool_wrenches = np.zeros((self.NUM_ROBOTS, 6), dtype=np.float64)
+        for robot_id, body_ids in enumerate(self.tool_subtree_body_ids):
+            eef_pos = self.data.site_xpos[self.eef_site_ids[robot_id]]
+            for body_id in body_ids:
+                mass = float(self.model.body_mass[body_id])
+                if mass <= 0.0:
+                    continue
+
+                velocity = np.zeros(6, dtype=np.float64)
+                acceleration = np.zeros(6, dtype=np.float64)
+                mujoco.mj_objectVelocity(
+                    self.model,
+                    self.data,
+                    mujoco.mjtObj.mjOBJ_BODY,
+                    int(body_id),
+                    velocity,
+                    0,
+                )
+                mujoco.mj_objectAcceleration(
+                    self.model,
+                    self.data,
+                    mujoco.mjtObj.mjOBJ_BODY,
+                    int(body_id),
+                    acceleration,
+                    0,
+                )
+
+                omega = velocity[:3]
+                alpha = acceleration[:3]
+                com_offset = self.data.xipos[body_id] - self.data.xpos[body_id]
+                com_acceleration = (
+                    acceleration[3:]
+                    + np.cross(alpha, com_offset)
+                    + np.cross(omega, np.cross(omega, com_offset))
+                )
+                force = mass * com_acceleration
+
+                inertia_rotation = self.data.ximat[body_id].reshape(3, 3)
+                inertia_world = (
+                    inertia_rotation
+                    @ np.diag(self.model.body_inertia[body_id])
+                    @ inertia_rotation.T
+                )
+                torque_at_com = (
+                    inertia_world @ alpha
+                    + np.cross(omega, inertia_world @ omega)
+                )
+
+                tool_wrenches[robot_id, :3] += force
+                tool_wrenches[robot_id, 3:6] += (
+                    torque_at_com
+                    + np.cross(self.data.xipos[body_id] - eef_pos, force)
+                )
+
+        self._tool_wrench_cache_time = current_time
+        self._tool_wrench_cache[:] = tool_wrenches
+        return tool_wrenches.copy()
+
+    @property
+    def eef_contact_wrench_at_eef_world(self) -> np.ndarray:
+        """Estimate object-contact wrench after removing modeled tool dynamics."""
+        raw_wrench = self.eef_wrench_at_eef_world
+        if not self.tool_wrench_compensation_enabled:
+            return raw_wrench
+        return raw_wrench - self.tool_dynamics_wrench_at_eef_world
+
+    @property
+    def tool_wrench_compensation_state(self) -> Dict[str, object]:
+        return {
+            "enabled": bool(self.tool_wrench_compensation_enabled),
+            "root_body_ids": self.eef_wrench_body_ids.copy(),
+            "body_ids": tuple(body_ids.copy() for body_ids in self.tool_subtree_body_ids),
+            "body_names": tuple(
+                tuple(
+                    mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, int(body_id))
+                    for body_id in body_ids
+                )
+                for body_ids in self.tool_subtree_body_ids
+            ),
+            "mass": self.tool_subtree_mass,
+            "com_world": self.tool_subtree_com_world,
+            "com_from_eef_world": (
+                self.tool_subtree_com_world - self.data.site_xpos[self.eef_site_ids]
+            ),
+            "modeled_wrench_at_eef_world": self.tool_dynamics_wrench_at_eef_world,
+            "raw_wrench_at_eef_world": self.eef_wrench_at_eef_world,
+            "contact_wrench_at_eef_world": self.eef_contact_wrench_at_eef_world,
+        }
+
+    @property
     def gripper_force_impedance_state(self) -> Tuple[Dict[str, float], Dict[str, float]]:
         return tuple(controller.state() for controller in self.gripper_force_controllers)
 
@@ -2803,6 +3411,7 @@ class PiBotEnv:
     def internal_wrench_filter_state(self) -> Dict[str, object]:
         return {
             "cutoff_hz": float(self.internal_wrench_lpf_cutoff_hz),
+            "order": int(self.internal_wrench_lpf_order),
             "alpha": float(self._internal_wrench_lpf_alpha()),
             "initialized": bool(self._internal_wrench_lpf_initialized),
             "filtered_wrench_ee_world": self._internal_wrench_lpf.copy(),
@@ -2818,7 +3427,7 @@ class PiBotEnv:
 
     @property
     def arm_mass_matrices(self) -> np.ndarray:
-        """Pinocchio arm inertia matrices ``[Mr_1(q_1), Mr_2(q_2)]``."""
+        """Pinocchio arm-plus-fixed-gripper inertia matrices."""
 
         return np.stack(
             [
@@ -2853,8 +3462,9 @@ class PiBotEnv:
     def arm_Dr0_matrices(self) -> np.ndarray:
         """Return ``D_r0 = Jr^{+T} Mr Jr^+`` for both arms.
 
-        ``Mr`` is the six-joint arm inertia from :class:`PinocchioArmDynamics`
-        and ``Jr`` is :attr:`arm_jacobians_world`.  The shape is ``(2, 6, 6)``.
+        ``Mr`` includes each gripper rigidly merged into joint 6 at its zero
+        pose.  ``Jr`` is :attr:`arm_jacobians_world`.  The shape is
+        ``(2, 6, 6)``.
         ``numpy.linalg.pinv`` is used so the expression remains defined near
         kinematic singularities.
         """
@@ -3029,6 +3639,41 @@ class PiBotEnv:
         return self.data.xipos[self.object_body_id].copy() - self.xr_real[:3]
 
     @property
+    def object_external_contacts(self) -> Tuple[Dict[str, object], ...]:
+        """Contacts between the transported object and anything except the tools."""
+        object_body_ids = set(int(body_id) for body_id in self.object_subtree_body_ids)
+        tool_body_ids = {
+            int(body_id)
+            for subtree_body_ids in self.tool_subtree_body_ids
+            for body_id in subtree_body_ids
+        }
+        contacts = []
+        for contact_id in range(self.data.ncon):
+            contact = self.data.contact[contact_id]
+            geom_ids = (int(contact.geom1), int(contact.geom2))
+            body_ids = tuple(int(self.model.geom_bodyid[geom_id]) for geom_id in geom_ids)
+            if body_ids[0] in object_body_ids:
+                object_side, other_side = 0, 1
+            elif body_ids[1] in object_body_ids:
+                object_side, other_side = 1, 0
+            else:
+                continue
+            if body_ids[other_side] in object_body_ids or body_ids[other_side] in tool_body_ids:
+                continue
+            contacts.append({
+                "contact_id": contact_id,
+                "object_geom_id": geom_ids[object_side],
+                "other_geom_id": geom_ids[other_side],
+                "other_body_id": body_ids[other_side],
+                "other_geom_name": mujoco.mj_id2name(
+                    self.model,
+                    mujoco.mjtObj.mjOBJ_GEOM,
+                    geom_ids[other_side],
+                ),
+            })
+        return tuple(contacts)
+
+    @property
     def object_gravity_balance_wrench_world(self) -> np.ndarray:
         """Reference-point wrench that balances object gravity in world frame."""
         f_support_world = -self.object_mass * self.model.opt.gravity.copy()
@@ -3067,6 +3712,7 @@ class PiBotEnv:
             state[key] = value.copy() if isinstance(value, np.ndarray) else value
         state["mass_est"] = float(self.object_mass_est)
         state["com_from_ref_world_est"] = self.object_com_from_ref_world_est.copy()
+        state["estimation_complete"] = bool(self._qs_estimation_complete)
         state["mass_window"] = np.asarray(self._qs_mass_window, dtype=np.float64).copy()
         state["com_window"] = np.asarray(self._qs_com_window, dtype=np.float64).copy()
         return state
@@ -3217,6 +3863,12 @@ class PiBotEnv:
             self.use_estimated_object_parameters_for_load_distribution
         )
         result["grasp_matrix_blocks_world"] = G_blocks
+        result["simulation_time"] = float(self.data.time)
+        result["solve_count"] = int(self.load_distribution_qp_solve_count + 1)
+        result["uses_estimated_object_parameters"] = bool(
+            self.use_estimated_object_parameters_for_load_distribution
+        )
+        self.load_distribution_qp_solve_count += 1
         self.last_load_distribution_qp = dict(result)
         if not result["success"]:
             warnings.warn(
@@ -3236,14 +3888,19 @@ class PiBotEnv:
     ) -> Dict[str, np.ndarray]:
         """Compute load-allocation residual internal wrench components.
 
-        Default ``F_I`` is ``F_I_ee_local = F_ee_meas_local - F_E_ee_local``:
-        the residual wrench at each EEF/contact point, expressed in that EEF's
-        local frame.  ``G_i`` is always the local 6x6 grasp block for robot
+        Default ``F_I`` is ``F_I_ee_local = F_contact_local - F_E_ee_local``.
+        After subtracting the modeled dynamics below the wrist sensor, the
+        remaining transmitted wrench uses the same robot-on-object convention
+        as QP ``F_E``.  ``G_i`` is always the local 6x6 grasp block for robot
         ``i``; no global grasp matrix inverse is used.
         """
         if eef_wrench_world is None:
-            F_ee_meas_world = self.eef_wrench_at_eef_world.copy()
+            F_ee_sensor_world = self.eef_wrench_at_eef_world.copy()
+            F_tool_ee_world = self.tool_dynamics_wrench_at_eef_world
+            F_ee_meas_world = self.eef_contact_wrench_at_eef_world
         else:
+            F_ee_sensor_world = self._coerce_robot_wrench(eef_wrench_world, "eef_wrench_world")
+            F_tool_ee_world = np.zeros((self.NUM_ROBOTS, 6), dtype=np.float64)
             F_ee_meas_world = self._coerce_robot_wrench(eef_wrench_world, "eef_wrench_world")
         G_blocks = self._coerce_grasp_matrix_blocks(grasp_matrix)
 
@@ -3276,6 +3933,8 @@ class PiBotEnv:
         F_I_ref_world = F_ref_meas_world - F_E_ref_world
 
         return {
+            "F_ee_sensor_world": F_ee_sensor_world,
+            "F_tool_ee_world": F_tool_ee_world,
             "F_ee_meas_world": F_ee_meas_world,
             "F_ref_meas_world": F_ref_meas_world,
             "F_E_ref_world": F_E_ref_world,

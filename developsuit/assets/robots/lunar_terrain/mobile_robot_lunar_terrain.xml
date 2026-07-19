@@ -96,13 +96,14 @@
                                             <joint name="joint6_left" pos="0 0 0" axis="0 0 1" />
                                             <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="link6" />
                                             <geom name="Link6_left_cnt" type="mesh" rgba="1 1 1 1" mesh="link6" />
-                                            <site name="eef_left_wrench" pos="0 0 0" />
-                                            <site name="end_effector_left" pos="0.0 0 0.2" size="0.005" rgba="1 0 0 1" type="sphere" />
                                             <body name="eef_real_left_site" pos="0 0 0.2" quat="0.7071068 0 0 0.7071068">
                                                 <site name="eef_real_left" size="0.005" rgba="1 0 0 0" type="sphere" />
                                             </body>
                                             <!--                      夹爪-->
                                             <body name="base_gripper_left">
+                                                <inertial pos="-0.000347277615 0.000104399048 0.056158604" quat="0.707517673 -0.00155188157 -0.000467944542 0.706693792" mass="0.6941060411756165" diaginertia="0.000958918974 0.00090130152 0.000382628542" />
+                                                <site name="eef_left_wrench" pos="0 0 0" />
+                                                <site name="end_effector_left" pos="0.0 0 0.2" size="0.005" rgba="1 0 0 1" type="sphere" />
                                                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.615686 0.639216 0.67451 1" mesh="base_link_gripper" />
                                                 <geom name="base_gripper_left_cnt" type="mesh" rgba="0.615686 0.639216 0.67451 1" mesh="base_link_gripper" />
                                                 <body name="Left_1_Link_gripper_left" pos="0.030141 0 0.10415" quat="0.707105 0.707108 0 0">
@@ -211,13 +212,14 @@
                                             <joint name="joint6_left_2" pos="0 0 0" axis="0 0 1" />
                                             <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="link6" />
                                             <geom name="Link6_left_cnt_2" type="mesh" rgba="1 1 1 1" mesh="link6" />
-                                            <site name="eef_left_wrench_2" pos="0 0 0" />
-                                            <site name="end_effector_left_2" pos="0.0 0 0.2" size="0.005" rgba="1 0 0 1" type="sphere" />
                                             <body name="eef_real_left_site_2" pos="0 0 0.2" quat="0.7071068 0 0 0.7071068">
                                                 <site name="eef_real_left_2" size="0.005" rgba="1 0 0 0" type="sphere" />
                                             </body>
                                             <!--                      夹爪-->
                                             <body name="base_gripper_left_2">
+                                                <inertial pos="-0.000347277615 0.000104399048 0.056158604" quat="0.707517673 -0.00155188157 -0.000467944542 0.706693792" mass="0.6941060411756165" diaginertia="0.000958918974 0.00090130152 0.000382628542" />
+                                                <site name="eef_left_wrench_2" pos="0 0 0" />
+                                                <site name="end_effector_left_2" pos="0.0 0 0.2" size="0.005" rgba="1 0 0 1" type="sphere" />
                                                 <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.615686 0.639216 0.67451 1" mesh="base_link_gripper" />
                                                 <geom name="base_gripper_left_cnt_2" type="mesh" rgba="0.615686 0.639216 0.67451 1" mesh="base_link_gripper" />
                                                 <body name="Left_1_Link_gripper_left_2" pos="0.030141 0 0.10415" quat="0.707105 0.707108 0 0">
@@ -282,8 +284,8 @@
         <joint joint1="Left_1_Joint_gripper_left_2" joint2="Right_2_Joint_gripper_left_2" polycoef="0 -1 0 0 0" solimp="0.95 0.99 0.001" solref="0.001 1" />
         <joint joint1="Left_1_Joint_gripper_left_2" joint2="Right_1_Joint_gripper_left_2" polycoef="0 -1 0 0 0" solimp="0.95 0.99 0.001" solref="0.001 1" />
         <joint joint1="Left_1_Joint_gripper_left_2" joint2="Right_Support_Joint_gripper_left_2" polycoef="0 -1 0 0 0" solimp="0.95 0.99 0.001" solref="0.001 1" />
-        <weld name="grasp_weld_left" site1="end_effector_left" site2="grasp_on_object_1" active="false" solimp="0.98 0.995 0.001" solref="0.005 1" />
-        <weld name="grasp_weld_left_2" site1="end_effector_left_2" site2="grasp_on_object_2" active="false" solimp="0.98 0.995 0.001" solref="0.005 1" />
+        <weld name="grasp_weld_left" site1="end_effector_left" site2="grasp_on_object_1" torquescale="1" active="false" solimp="0.98 0.995 0.001" solref="0.005 1" />
+        <weld name="grasp_weld_left_2" site1="end_effector_left_2" site2="grasp_on_object_2" torquescale="1" active="false" solimp="0.98 0.995 0.001" solref="0.005 1" />
     </equality>
     <contact>
         <exclude body1="arm_base_link_left" body2="Link1_left" />

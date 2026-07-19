@@ -1,11 +1,11 @@
 """Build fixed-base arm dynamics models from MuJoCo MJCF files.
 
 The scene MJCF files in this project contain a mobile base, an arm mount, a
-six-axis arm, and a gripper in one kinematic tree.  Pinocchio dynamics used by
-the arm controllers should contain only the arm.  This module extracts the
+six-axis arm, and a gripper in one kinematic tree.  This module extracts the
 specified arm subtree and constructs a fixed-base Pinocchio model from the
-``body``, ``joint``, and ``inertial`` elements.  Bodies outside the selected
-joint paths, including the gripper, are deliberately excluded.
+``body``, ``joint``, and ``inertial`` elements.  Optional fixed attachment
+subtrees, such as a gripper approximated at its zero joint configuration, can
+be rigidly merged into their nearest selected arm joint during initialization.
 """
 
 from __future__ import annotations
@@ -57,6 +57,12 @@ class PinocchioArmDynamics:
         excluded as mobile-base or mount dynamics.
     joint_names:
         Ordered arm joint names.  The returned matrix uses this same order.
+    fixed_body_subtrees:
+        Optional body names whose complete descendant trees are treated as
+        rigid attachments.  Every inertial body in such a tree is transformed
+        at the MJCF zero joint configuration and appended to the nearest
+        selected arm joint.  Joints and their armature/damping/friction terms
+        inside the attachment are deliberately ignored.
 
     Notes
     -----
@@ -71,6 +77,7 @@ class PinocchioArmDynamics:
         xml_path: str | Path,
         arm_root_body: str,
         joint_names: Sequence[str],
+        fixed_body_subtrees: Sequence[str] = (),
     ) -> None:
         self.xml_path = Path(xml_path).expanduser().resolve()
         if not self.xml_path.is_file():
@@ -82,6 +89,12 @@ class PinocchioArmDynamics:
             raise ValueError("joint_names must contain at least one arm joint")
         if len(set(self.joint_names)) != len(self.joint_names):
             raise ValueError(f"joint_names must be unique, got {self.joint_names}")
+        self.fixed_body_subtrees = tuple(str(name) for name in fixed_body_subtrees)
+        if len(set(self.fixed_body_subtrees)) != len(self.fixed_body_subtrees):
+            raise ValueError(
+                "fixed_body_subtrees must be unique, got "
+                f"{self.fixed_body_subtrees}"
+            )
 
         self._pin = self._import_pinocchio()
         self._xml_root = ET.parse(self.xml_path).getroot()
@@ -93,6 +106,12 @@ class PinocchioArmDynamics:
             raise ValueError(
                 f"Arm root body '{self.arm_root_body}' was not found in {self.xml_path}"
             ) from exc
+        missing_fixed_bodies = set(self.fixed_body_subtrees).difference(self._body_by_name)
+        if missing_fixed_bodies:
+            raise ValueError(
+                f"Fixed attachment bodies were not found in {self.xml_path}: "
+                f"{sorted(missing_fixed_bodies)}"
+            )
 
         self.link_parameters = self._extract_link_parameters()
         self.model, self._joint_ids, self._joint_armatures = self._build_model()
@@ -116,10 +135,16 @@ class PinocchioArmDynamics:
         xml_path: str | Path,
         arm_root_body: str,
         joint_names: Sequence[str],
+        fixed_body_subtrees: Sequence[str] = (),
     ) -> "PinocchioArmDynamics":
         """Create one arm dynamics object from an MJCF file."""
 
-        return cls(xml_path=xml_path, arm_root_body=arm_root_body, joint_names=joint_names)
+        return cls(
+            xml_path=xml_path,
+            arm_root_body=arm_root_body,
+            joint_names=joint_names,
+            fixed_body_subtrees=fixed_body_subtrees,
+        )
 
     @property
     def nq(self) -> int:
@@ -135,7 +160,7 @@ class PinocchioArmDynamics:
 
     @property
     def total_mass(self) -> float:
-        """Total mass of the extracted arm, excluding base and gripper."""
+        """Total mass of the extracted arm and its fixed attachments."""
 
         return float(sum(float(inertia.mass) for inertia in self.model.inertias))
 
@@ -174,6 +199,7 @@ class PinocchioArmDynamics:
         model = self._pin.Model()
         joint_ids: Dict[str, int] = {}
         joint_armatures: Dict[str, float] = {}
+        appended_fixed_bodies: set[str] = set()
 
         root_inertial = self._parse_inertial(self._root_body)
         if root_inertial is not None:
@@ -187,6 +213,7 @@ class PinocchioArmDynamics:
             model=model,
             joint_ids=joint_ids,
             joint_armatures=joint_armatures,
+            appended_fixed_bodies=appended_fixed_bodies,
         )
 
         missing = set(self.joint_names).difference(joint_ids)
@@ -194,6 +221,12 @@ class PinocchioArmDynamics:
             raise ValueError(
                 f"The requested joints are not descendants of '{self.arm_root_body}': "
                 f"{sorted(missing)}"
+            )
+        missing_fixed_bodies = set(self.fixed_body_subtrees).difference(appended_fixed_bodies)
+        if missing_fixed_bodies:
+            raise ValueError(
+                "Fixed attachment bodies must be descendants of a selected arm joint; "
+                f"not attached: {sorted(missing_fixed_bodies)}"
             )
         ordered_joint_ids = tuple(joint_ids[name] for name in self.joint_names)
         ordered_armatures = np.asarray(
@@ -209,8 +242,19 @@ class PinocchioArmDynamics:
         model,
         joint_ids: Dict[str, int],
         joint_armatures: Dict[str, float],
+        appended_fixed_bodies: set[str],
     ) -> None:
         for child_body in body.findall("body"):
+            child_name = child_body.get("name")
+            if child_name in self.fixed_body_subtrees:
+                self._append_fixed_subtree(
+                    body=child_body,
+                    parent_joint_id=parent_joint_id,
+                    parent_to_body=parent_to_body,
+                    model=model,
+                )
+                appended_fixed_bodies.add(str(child_name))
+                continue
             if not self._subtree_contains_requested_joint(child_body):
                 continue
 
@@ -253,6 +297,7 @@ class PinocchioArmDynamics:
                     model=model,
                     joint_ids=joint_ids,
                     joint_armatures=joint_armatures,
+                    appended_fixed_bodies=appended_fixed_bodies,
                 )
                 continue
 
@@ -287,6 +332,34 @@ class PinocchioArmDynamics:
                 model=model,
                 joint_ids=joint_ids,
                 joint_armatures=joint_armatures,
+                appended_fixed_bodies=appended_fixed_bodies,
+            )
+
+    def _append_fixed_subtree(
+        self,
+        body: ET.Element,
+        parent_joint_id: int,
+        parent_to_body,
+        model,
+    ) -> None:
+        """Rigidly append one complete MJCF body tree at its zero pose."""
+
+        parent_to_current = parent_to_body * self._body_placement(body)
+        inertial = self._parse_inertial(body)
+        if inertial is not None:
+            inertia, inertial_placement = inertial
+            model.appendBodyToJoint(
+                parent_joint_id,
+                inertia,
+                parent_to_current * inertial_placement,
+            )
+
+        for child_body in body.findall("body"):
+            self._append_fixed_subtree(
+                body=child_body,
+                parent_joint_id=parent_joint_id,
+                parent_to_body=parent_to_current,
+                model=model,
             )
 
     def _extract_link_parameters(self) -> Tuple[ArmLinkParameters, ...]:

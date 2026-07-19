@@ -1,4 +1,4 @@
-"""Validate the arm-only Pinocchio mass matrix against MuJoCo after EEF tracking.
+"""Validate the Pinocchio arm-plus-fixed-gripper mass matrix against MuJoCo.
 
 Only the first two, open-gripper phases are run:
 
@@ -6,11 +6,10 @@ Only the first two, open-gripper phases are run:
 2. use IK to track a circular end-effector trajectory.
 
 No gripper is closed and no grasp weld is enabled.  The Pinocchio backend
-intentionally excludes gripper bodies, whereas the raw MuJoCo joint-space mass
-submatrix includes them even without a grasp.  Therefore this script prints
-both the raw MuJoCo matrix and an arm-only MuJoCo reference created in a
-separate model with gripper inertias set to zero.  The latter is asserted
-against ``PinocchioArmDynamics.Mr(q)``.
+rigidly merges each complete gripper subtree into joint 6 at the gripper zero
+configuration.  This script compares it with a separate MuJoCo reference whose
+gripper joints are set to zero, and also prints the small approximation error at
+the gripper's actual configuration.
 """
 
 from __future__ import annotations
@@ -261,13 +260,8 @@ def _subtree_body_ids(model: mujoco.MjModel, root_body_id: int) -> np.ndarray:
     return np.asarray(body_ids, dtype=np.int32)
 
 
-def _arm_only_mujoco_mass_blocks(env: PiBotEnv) -> np.ndarray:
-    """Return an independent MuJoCo reference with gripper inertias removed.
-
-    This does not mutate the simulation model.  It matches the Pinocchio
-    backend's arm-only model scope: mobile base, mount, gripper, and transport
-    object are excluded from the comparison.
-    """
+def _fixed_gripper_mujoco_mass_blocks(env: PiBotEnv) -> np.ndarray:
+    """Return an independent reference with all gripper joints at zero."""
 
     comparison_model = mujoco.MjModel.from_xml_path(str(env.xml_path))
     comparison_data = mujoco.MjData(comparison_model)
@@ -280,8 +274,10 @@ def _arm_only_mujoco_mass_blocks(env: PiBotEnv) -> np.ndarray:
         if body_id < 0:
             raise ValueError(f"Gripper root body '{body_name}' was not found in {env.xml_path}")
         gripper_body_ids = _subtree_body_ids(comparison_model, body_id)
-        comparison_model.body_mass[gripper_body_ids] = 0.0
-        comparison_model.body_inertia[gripper_body_ids] = 0.0
+        gripper_joint_ids = np.flatnonzero(
+            np.isin(comparison_model.jnt_bodyid, gripper_body_ids)
+        )
+        comparison_data.qpos[comparison_model.jnt_qposadr[gripper_joint_ids]] = 0.0
 
     mujoco.mj_forward(comparison_model, comparison_data)
     return _arm_mass_blocks(
@@ -300,31 +296,36 @@ def compare_mass_matrices(env: PiBotEnv, rtol: float, atol: float) -> None:
         env.data,
         (env.arm1_joint_ids, env.arm2_joint_ids),
     )
-    mujoco_arm_only_mass = _arm_only_mujoco_mass_blocks(env)
-    difference = pinocchio_mass - mujoco_arm_only_mass
-    comparison_passed = np.allclose(pinocchio_mass, mujoco_arm_only_mass, rtol=rtol, atol=atol)
+    mujoco_fixed_gripper_mass = _fixed_gripper_mujoco_mass_blocks(env)
+    difference = pinocchio_mass - mujoco_fixed_gripper_mass
+    comparison_passed = np.allclose(
+        pinocchio_mass,
+        mujoco_fixed_gripper_mass,
+        rtol=rtol,
+        atol=atol,
+    )
 
     print("\n" + "=" * 88)
     print("Mr validation at the end of Step 2 (open grippers, grasp weld disabled)")
-    print("Pinocchio and the arm-only MuJoCo reference use q in joint1..joint6 order.")
+    print("Both references use q in joint1..joint6 order and fix gripper joints at zero.")
     for robot_id, dynamics in enumerate(env.pinocchio_arm_dynamics):
         raw_difference = mujoco_raw_mass[robot_id] - pinocchio_mass[robot_id]
         print(f"\nRobot {robot_id + 1}")
         print("q [rad]:")
         print(env.arm_qpos_left if robot_id == 0 else env.arm_qpos_left_2)
-        print("Pinocchio Mr (arm only):")
+        print("Pinocchio Mr (arm + rigidly merged gripper):")
         print(pinocchio_mass[robot_id])
         print("MuJoCo Mr submatrix (includes gripper):")
         print(mujoco_raw_mass[robot_id])
-        print("MuJoCo Mr submatrix (gripper inertias removed):")
-        print(mujoco_arm_only_mass[robot_id])
+        print("MuJoCo Mr submatrix (gripper joints fixed at zero):")
+        print(mujoco_fixed_gripper_mass[robot_id])
         print(
-            "raw MuJoCo vs Pinocchio: "
+            "actual movable-gripper MuJoCo vs fixed-gripper Pinocchio: "
             f"max_abs={np.max(np.abs(raw_difference)):.3e}, "
             f"fro_norm={np.linalg.norm(raw_difference):.3e}"
         )
         print(
-            "arm-only MuJoCo vs Pinocchio: "
+            "zero-gripper MuJoCo vs Pinocchio: "
             f"max_abs={np.max(np.abs(difference[robot_id])):.3e}, "
             f"fro_norm={np.linalg.norm(difference[robot_id]):.3e}"
         )
@@ -333,7 +334,8 @@ def compare_mass_matrices(env: PiBotEnv, rtol: float, atol: float) -> None:
 
     if not comparison_passed:
         raise AssertionError(
-            "Pinocchio Mr does not match the arm-only MuJoCo reference. "
+            "Pinocchio Mr does not match the zero-configuration fixed-gripper "
+            "MuJoCo reference. "
             f"Maximum absolute difference: {np.max(np.abs(difference)):.3e}"
         )
 
