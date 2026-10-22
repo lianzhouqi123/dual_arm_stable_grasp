@@ -1,0 +1,48 @@
+{
+  "version": "DEPLOYABLE_COMMON_PD_V1_2",
+  "baseline": "V1_1_RELATIVE_COMPLIANCE_PASS",
+  "relative_compliance": {
+    "wrench_order": ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"],
+    "wrench_ordering": "fixed global arm0-arm1",
+    "tx_primitive": {"frozen": true, "wrench_sign": -1.0},
+    "initial_guess": {
+      "deadzone": [0.05, 0.05, 0.05, 0.02, 0.02, 0.02],
+      "lowpass_cutoff_hz": [30.0, 30.0, 30.0, 30.0, 30.0, 30.0],
+      "admittance_mass": [5.0, 5.0, 5.0, 0.002, 0.002, 0.002],
+      "bandwidth_hz": [5.0, 5.0, 5.0, 5.0, 5.0, 5.0],
+      "damping_ratio": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "kp_relative": [2.8, 700.0, 700.0, 1.4, 1.4, 1.4],
+      "kd_relative": [0.125, 0.725, 0.725, 0.05, 0.05, 0.05],
+      "displacement_limit": [0.005, 0.005, 0.005, 0.05, 0.05, 0.05],
+      "velocity_limit": [0.02, 0.02, 0.02, 0.2, 0.2, 0.2]
+    },
+    "qualification_note": "New-axis values are initial guesses only, never pre-validated dormant-axis parameters."
+  },
+  "qualification_limits": {
+    "local_servo_bandwidth_hz": null,
+    "local_servo_bandwidth_note": "Supply a measured local servo bandwidth during qualification; the 1 kHz execution rate is not a bandwidth measurement.",
+    "characteristic_length_m": null,
+    "characteristic_length_source": null,
+    "characteristic_length_note": "Optional [F,T/l_c] normalization is disabled until a physical grasp/object length is explicitly justified.",
+    "new_axis_saturation_duty_max": 0.05,
+    "tracking_ratio_max": 1.10,
+    "distributed_delta_u_R_peak_max": 0.10,
+    "common_leak_peak_max": 0.05
+  },
+  "fx_relative_servo_probe": {
+    "frequencies_hz": [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0],
+    "component_amplitude_m": 0.0001,
+    "ramp_time_s": 2.0,
+    "analysis_discard_s": 3.5,
+    "one_hz_magnitude_min": 0.5,
+    "one_hz_magnitude_max": 1.5,
+    "one_hz_abs_phase_max_deg": 45.0,
+    "total_chain_one_hz_abs_phase_max_deg": 60.0,
+    "one_hz_coherence_min": 0.8,
+    "repeatability_magnitude_ratio_tolerance": 0.2,
+    "repeatability_phase_tolerance_deg": 15.0,
+    "saturation_duty_max": 0.01,
+    "physical_internal_fx_rms_ratio_max": 1.10,
+    "common_leak_peak_max": 0.05
+  }
+}

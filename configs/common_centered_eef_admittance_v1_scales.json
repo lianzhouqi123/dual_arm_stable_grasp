@@ -1,0 +1,22 @@
+{
+  "schema": "COMMON_CENTERED_6D_EEF_ADMITTANCE_V1_SCALES",
+  "source": "frozen RBF-V3 nominal-plant 36 s baseline, 100 Hz active ticks, no new-controller data",
+  "source_file": "results/rbf_v3_full_demo_default_validation/timeseries.npz",
+  "source_sha256": "f7cbee66640786dc232dfd1530d793ce3b93d0e91a885e752dce125f9dc74b9b",
+  "calibration_samples": 2750,
+  "coordinate_order": ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"],
+  "method": "P95 absolute of T_W^-1(F_c) internal coordinate minus T_W^-1(F_static) internal coordinate, using same-time 100 Hz bilateral frozen wrench estimates and frozen nominal payload/grasp estimator",
+  "e_internal_scale": [
+    6.76420937932226,
+    1.8205816270977555,
+    0.18481723734859723,
+    0.2974157679033003,
+    0.7660664811664846,
+    1.3820286568779714
+  ],
+  "displacement_allow": [0.005, 0.005, 0.005, 0.05, 0.05, 0.05],
+  "velocity_allow": [0.02, 0.02, 0.02, 0.2, 0.2, 0.2],
+  "force_cutoff_hz": 3.0,
+  "natural_frequency_hz": 2.5,
+  "damping_ratio": 1.0
+}

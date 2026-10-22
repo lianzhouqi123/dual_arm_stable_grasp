@@ -1,0 +1,9 @@
+{
+  "schema": "DISTRIBUTED_6D_INTERNAL_COMPLIANCE_V1_SCALES",
+  "source": "fixed frozen RBF-V3 nominal 36s baseline; 100 Hz active samples; 3 Hz causal LPF; P95 absolute body-frame internal residual",
+  "source_file": "results/rbf_v3_full_demo_default_validation/timeseries.npz",
+  "source_sha256": "f7cbee66640786dc232dfd1530d793ce3b93d0e91a885e752dce125f9dc74b9b",
+  "coordinate_order": ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"],
+  "lambda_scale": [6.40271570, 1.69512606, 0.16230829, 0.28317688, 0.72787672, 1.32932944],
+  "note": "Baseline static support was reconstructed from frozen nominal grasp geometry and payload mass. Shadow reports its directly observed residual separately."
+}

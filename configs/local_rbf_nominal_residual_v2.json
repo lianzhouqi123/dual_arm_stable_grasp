@@ -1,0 +1,82 @@
+{
+  "version": "LOCAL_RBF_NOMINAL_MODEL_RESIDUAL_V2",
+  "frozen_baseline": "DEPLOYABLE_COMMON_PD_V1_1_SELECTIVE_TX_SIGN_MINUS_ONE",
+  "v1_reference": "results/local_rbf_nominal_residual_v1",
+  "modes": ["off", "shadow", "applied"],
+  "default_mode": "off",
+  "local_only": true,
+  "input": {
+    "order": ["q1", "q2", "q3", "q4", "q5", "q6", "dq1", "dq2", "dq3", "dq4", "dq5", "dq6", "qddr1", "qddr2", "qddr3", "qddr4", "qddr5", "qddr6"],
+    "normalization_source": "frozen nominal-off plus B8F-R3-off legal local-state samples",
+    "normalization_method": "per-arm midpoint and half-range of 0.5/99.5 percentiles",
+    "normalization_clamp": 3.0,
+    "optional_sin_cos_probe_enabled": false,
+    "forbidden": ["simulator_qacc", "true_dynamics", "remote_arm_state", "remote_truth", "contact_or_internal_wrench", "payload_truth", "future_state"]
+  },
+  "basis": {
+    "asset": "configs/local_rbf_v2_basis.npz",
+    "manifest": "configs/local_rbf_v2_basis_manifest.json",
+    "asset_hash_sha256": "cf59a82a52f5a830cd517950a103518a271e2b0b2af6ead4eebe498be7673104",
+    "basis_count_per_arm": 64,
+    "per_arm_independent": true,
+    "center_generation": "deterministic k-means++ on normalized legal local-state trajectories",
+    "center_seed": 20260926,
+    "width_generation": "0.75 times mean 8-nearest-center distance",
+    "width_alpha": 0.75,
+    "width_neighbor_count": 8,
+    "effective_threshold_fraction": 0.1,
+    "diagnostic_effective_ratio_target": [0.2, 0.4],
+    "online_center_motion": false,
+    "feature_normalization": "none"
+  },
+  "reference": {
+    "pseudoinverse_damping": 0.03,
+    "reference_filter_time_constant_s": 0.02,
+    "qdot_reference_limit_rad_s": [1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+    "qddot_reference_limit_rad_s2": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+    "jacobian_singular_value_min": 0.005,
+    "task_error_correction": [0.5, 0.5, 0.5, 0.3, 0.3, 0.3],
+    "task_twist_limit": [0.3, 0.3, 0.3, 0.8, 0.8, 0.8],
+    "torque_feedback_path_changed": false
+  },
+  "adaptation": {
+    "equation": "Wdot=Proj[-g*gamma*phi*s^T-sigma*gamma*W]",
+    "parameter_groups": {
+      "G1": {"learning_rate": 1.0, "leakage": 0.001, "diagnostic_only": false},
+      "G2": {"learning_rate": 5.0, "leakage": 0.001, "diagnostic_only": false},
+      "G3": {"learning_rate": 10.0, "leakage": 0.0001, "diagnostic_only": false},
+      "G4": {"learning_rate": 5.0, "leakage": 0.0, "diagnostic_only": true}
+    },
+    "initial_weights": "zero",
+    "weight_norm_limit": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+    "output_limit_Nm": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+    "gate": ["grasp_valid", "solver_healthy", "finite", "no_torque_saturation", "no_severe_jacobian_singularity"],
+    "gate_off_behavior": "adaptation_zero_with_smooth_sigma_leakage_no_reset",
+    "integration": "1kHz_forward_Euler"
+  },
+  "safety": {
+    "joint_torque_limit_Nm": 80.0,
+    "phase_interior_torque_rate_limit_Nm_s": 250.0,
+    "weight_drift_fraction_of_limit": 0.9,
+    "output_saturation_duty_max": 0.05
+  },
+  "selection": {
+    "eligible_groups": ["G1", "G2", "G3"],
+    "closed_chain_degradation_ratio_max": 1.1,
+    "torque_rate_degradation_ratio_max": 1.25,
+    "prefer_highest_safe_authority": true
+  },
+  "comparison": {
+    "tracking_degradation_ratio_max": 1.1,
+    "Rx_degradation_ratio_max": 1.1,
+    "internal_group_degradation_ratio_max": 1.1,
+    "internal_Tx_degradation_ratio_max": 1.1,
+    "torque_rate_degradation_ratio_max": 1.25,
+    "nominal_rbf_torque_ratio_max": 0.1,
+    "authority_gain_over_v1_min": 3.0,
+    "absolute_authority_ratio_min": 0.001,
+    "minimum_clear_benefit_fraction": 0.01,
+    "direction_consistent_benefit_count": 2,
+    "leakage_dominated_ratio": 1.0
+  }
+}

@@ -1,0 +1,58 @@
+{
+  "version": "LOCAL_RBF_NOMINAL_MODEL_RESIDUAL_V1",
+  "frozen_baseline": "DEPLOYABLE_COMMON_PD_V1_1_SELECTIVE_TX_SIGN_MINUS_ONE",
+  "modes": ["off", "shadow", "applied"],
+  "default_mode": "off",
+  "local_only": true,
+  "input": {
+    "order": ["q1", "q2", "q3", "q4", "q5", "q6", "dq1", "dq2", "dq3", "dq4", "dq5", "dq6", "qddr1", "qddr2", "qddr3", "qddr4", "qddr5", "qddr6"],
+    "normalization_center": [0.0, -0.88, -1.65, 0.0, 0.96, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "normalization_scale": [3.141592653589793, 1.5, 1.5, 3.141592653589793, 1.5, 3.141592653589793, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+    "normalization_clamp": 3.0,
+    "forbidden": ["simulator_qacc", "true_dynamics", "remote_truth", "contact_truth", "payload_truth", "future_state"]
+  },
+  "basis": {
+    "basis_count": 32,
+    "center_generation": "deterministic_normalized_space_uniform_plus_origin",
+    "center_seed": 20260925,
+    "center_radius": 1.25,
+    "gaussian_width": 3.0,
+    "online_center_motion": false
+  },
+  "reference": {
+    "pseudoinverse_damping": 0.03,
+    "reference_filter_time_constant_s": 0.02,
+    "qdot_reference_limit_rad_s": [1.5, 1.5, 1.5, 1.5, 1.5, 1.5],
+    "qddot_reference_limit_rad_s2": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+    "jacobian_singular_value_min": 0.005,
+    "task_error_correction": [0.5, 0.5, 0.5, 0.3, 0.3, 0.3],
+    "task_twist_limit": [0.3, 0.3, 0.3, 0.8, 0.8, 0.8],
+    "torque_feedback_path_changed": false
+  },
+  "adaptation": {
+    "equation": "Wdot=Proj[-g*gamma*phi*s^T-sigma*gamma*W]",
+    "learning_rate": 0.2,
+    "leakage": 0.05,
+    "initial_weights": "zero",
+    "weight_norm_limit": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+    "output_limit_Nm": [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+    "gate": ["grasp_valid", "solver_healthy", "finite", "no_torque_saturation", "no_severe_jacobian_singularity"],
+    "gate_off_behavior": "adaptation_zero_with_smooth_sigma_leakage_no_reset",
+    "integration": "1kHz_forward_Euler"
+  },
+  "safety": {
+    "joint_torque_limit_Nm": 80.0,
+    "phase_interior_torque_rate_limit_Nm_s": 250.0,
+    "weight_drift_fraction_of_limit": 0.9,
+    "output_saturation_duty_max": 0.05
+  },
+  "comparison": {
+    "tracking_degradation_ratio_max": 1.1,
+    "Rx_degradation_ratio_max": 1.1,
+    "internal_group_degradation_ratio_max": 1.1,
+    "internal_Tx_degradation_ratio_max": 1.1,
+    "torque_rate_degradation_ratio_max": 1.25,
+    "nominal_rbf_torque_ratio_max": 0.1,
+    "minimum_clear_benefit_fraction": 0.01
+  }
+}

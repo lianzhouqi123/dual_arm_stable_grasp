@@ -1,0 +1,49 @@
+{
+  "name": "V3_LOCAL_ARM_RESIDUAL_ADAPTATION_V2",
+  "frozen_base": "REACH_BANDLIMITED_SELF_INERTIA_V3",
+  "control_dt_s": 0.001,
+  "online_inputs": ["q", "dq", "qddot_star", "V_b_b", "g_b"],
+  "forbidden_online_inputs": ["F_c", "F_i_d", "s_C", "physical_residual", "weld_reaction", "true_base_acceleration", "future_state", "peer_1khz_state"],
+  "feature_blocks": {
+    "M": {"raw": "q", "capacity": 64, "structure": "phi_M(q) kron tanh_normalized(qddot_star)"},
+    "C": {"raw": ["q", "dq"], "capacity": 96, "structure": "phi_C(q,dq)"},
+    "B": {"raw": ["q", "V_b_b"], "capacity": 96, "structure": "phi_B(q,V_b_b)"},
+    "G": {"raw": ["q", "g_b"], "capacity": 64, "structure": "phi_G(q,g_b)"}
+  },
+  "normalization": {
+    "method": "median and max(P95 absolute deviation, fixed floor), then tanh",
+    "online_min_max": false,
+    "online_clip": false,
+    "shared_across_scenarios": true
+  },
+  "basis": {
+    "center_method": "deterministic kmeans++ on frozen legal normalized manifold",
+    "width_method": "median nearest-neighbor center geometry",
+    "normalized_basis": "phi/(1e-12 + sum(phi))",
+    "same_basis_for_control_and_adaptation": true
+  },
+  "reference": {
+    "definition": "qdot_r[k+1] = qdot_r[k] + 0.001*qddot_star[k]",
+    "execution_error": "s_E = dq - qdot_r",
+    "initialization": "qdot_r(t0) = dq(t0)",
+    "phase_transition_reset": false
+  },
+  "controller": {
+    "law": "tau_E = W_hat_T psi - K_v*s_E - K_B*tanh(s_E/phi_E)",
+    "initial_weights": "zero",
+    "adaptation": "Proj[-Gamma*psi*s_E_T - sigma*Gamma*W_hat]",
+    "gate": "controller_active and both_welds_valid and finite and no_actuator_saturation",
+    "gate_closed": "exactly_zero_weight_derivative_no_reset",
+    "output_clamp": false,
+    "abort_on_excess_tau_E": true
+  },
+  "phase_a": {
+    "controller_enabled": false,
+    "required_gt_forms": ["direct_true_model"],
+    "secondary_gt_form": "closed_loop_reconstruction_when_contact_truth_is_reliable",
+    "required_holdouts": ["time_block", "scenario"],
+    "missing_gt_classification": "ARM_RESIDUAL_AUDIT_BLOCKED",
+    "nonlearnable_requires_executed_gt_test": true,
+    "phase_b_enabled": false
+  }
+}

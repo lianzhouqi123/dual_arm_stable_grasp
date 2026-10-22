@@ -1,0 +1,384 @@
+{
+  "version": "DEPLOYABLE_COMMON_PD_V1_1",
+  "baseline": "DEPLOYABLE_COMMON_PD_V1",
+  "baseline_reference_directory": "results/deployable_common_pd_v1",
+  "relative_compliance": {
+    "default_mode": "off",
+    "modes": [
+      "off",
+      "shadow",
+      "applied"
+    ],
+    "selected_axis_default": "Tx",
+    "axis_names": [
+      "Fx",
+      "Fy",
+      "Fz",
+      "Tx",
+      "Ty",
+      "Tz"
+    ],
+    "wrench_sign_default": 1.0,
+    "deadzone": [
+      0.05,
+      0.05,
+      0.05,
+      0.02,
+      0.02,
+      0.02
+    ],
+    "lowpass_cutoff_Hz": [
+      30.0,
+      30.0,
+      30.0,
+      30.0,
+      30.0,
+      30.0
+    ],
+    "admittance_mass": [
+      5.0,
+      5.0,
+      5.0,
+      0.002,
+      0.002,
+      0.002
+    ],
+    "admittance_bandwidth_Hz": [
+      5.0,
+      5.0,
+      5.0,
+      5.0,
+      5.0,
+      5.0
+    ],
+    "admittance_damping_ratio": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "admittance_stiffness": [
+      4934.802200544679,
+      4934.802200544679,
+      4934.802200544679,
+      1.9739208802178716,
+      1.9739208802178716,
+      1.9739208802178716
+    ],
+    "admittance_damping": [
+      314.1592653589793,
+      314.1592653589793,
+      314.1592653589793,
+      0.12566370614359174,
+      0.12566370614359174,
+      0.12566370614359174
+    ],
+    "kp_relative": [
+      2.8,
+      700.0,
+      700.0,
+      1.4,
+      1.4,
+      1.4
+    ],
+    "kd_relative": [
+      0.125,
+      0.7250000000000001,
+      0.7250000000000001,
+      0.05,
+      0.05,
+      0.05
+    ],
+    "kp_ratio_of_common": 0.35,
+    "kd_ratio_of_common": 0.025,
+    "displacement_limit": [
+      0.005,
+      0.005,
+      0.005,
+      0.05,
+      0.05,
+      0.05
+    ],
+    "velocity_limit": [
+      0.02,
+      0.02,
+      0.02,
+      0.2,
+      0.2,
+      0.2
+    ],
+    "gate_contact_min_N": 0.05,
+    "gate_wrench_max": [
+      50.0,
+      50.0,
+      50.0,
+      5.0,
+      5.0,
+      5.0
+    ],
+    "gate_phases": [
+      "weld_hold",
+      "lift",
+      "final_hold",
+      "circle",
+      "compliance_release",
+      "disturbance",
+      "recovery"
+    ],
+    "packet_smoothing_ticks": 5,
+    "estimator_model_source": "developsuit/assets/robots/mobile_robot.xml",
+    "torque_law": "tau_i = h_i,nom + tau_payload,i + J_i^T (u_C + s_i u_R)/sqrt(2), s=(+1,-1)",
+    "wrench_definition": "w_R = (w_hat_1 - w_hat_2)/sqrt(2) (H-relative proxy, not physical F_I)",
+    "rate_structure": "100 Hz cross-arm packet -> 5 ms causal smoothing -> 1 kHz local admittance"
+  },
+  "v1_configuration": {
+    "version": "DEPLOYABLE_COMMON_PD_V1",
+    "simulation_runtime": {
+      "control_dt_s": 0.001,
+      "local_control_rate_Hz": 1000.0,
+      "sim_duration_s": 36.0,
+      "random_seed": 20260917,
+      "start_mode_default": "from_zero",
+      "start_mode_choices": [
+        "checkpoint",
+        "from_zero"
+      ],
+      "precontroller_end_time_s": 8.5,
+      "active_start_index": 8500,
+      "phase_names": [
+        "hold",
+        "align",
+        "close",
+        "weld_hold",
+        "lift",
+        "final_hold",
+        "circle",
+        "compliance_release",
+        "disturbance",
+        "recovery"
+      ],
+      "phase_durations_s": [
+        1.0,
+        6.0,
+        1.5,
+        1.0,
+        5.0,
+        2.5,
+        8.0,
+        1.0,
+        6.0,
+        4.0
+      ]
+    },
+    "communication": {
+      "rate_Hz": 100.0,
+      "period_s": 0.01,
+      "period_ticks": 10,
+      "causal_smoothing_time_s": 0.005,
+      "causal_smoothing_ticks": 5
+    },
+    "common_PD": {
+      "kp": [
+        8.0,
+        2000.0,
+        2000.0,
+        4.0,
+        4.0,
+        4.0
+      ],
+      "kd": [
+        5.0,
+        29.0,
+        29.0,
+        2.0,
+        2.0,
+        2.0
+      ],
+      "relative_command_enabled": false
+    },
+    "nominal_arm_dynamics": {
+      "source": "developsuit/assets/robots/mobile_robot.xml",
+      "mass_scale": 1.0,
+      "COM_offset_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "use_MuJoCo_qfrc_bias_online": false,
+      "use_explicit_joint_mass_inverse": false,
+      "plant_mismatch": {
+        "enabled_by_default": false,
+        "switch": "--plant-mismatch",
+        "mass_scale_range": [
+          0.9,
+          1.1
+        ],
+        "COM_offset_max_m": 0.005,
+        "seed": 20260917,
+        "branches": [
+          "R1",
+          "R2",
+          "R3",
+          "R4",
+          "R5"
+        ],
+        "default_branch": "R1",
+        "fresh_seed_per_run": true,
+        "reference_sample_set_hash_sha256": "c296e37a71100e0db9e36be3485c6ff56116e32fb73487ce36a4e83908784854",
+        "target": "MuJoCo real arm joint-owning-body mass/COM/COM-frame principal inertia",
+        "controller_side_nominal_model": "unchanged (identity nominal parameters)",
+        "sampling": "one draw per run by default (fresh seed, recorded); --mismatch-seed fixes the seed; seed 20260917 reproduces the pre-committed B8E/B8F samples"
+      }
+    },
+    "payload_grasp_estimate": {
+      "nominal_mass_kg": 0.25,
+      "nominal_COM_m": [
+        0.02,
+        0.0,
+        0.008
+      ],
+      "nominal_inertia_diagonal_kg_m2_inactive": [
+        0.02,
+        0.02,
+        0.02
+      ],
+      "grasp_arm1_pose_object": [
+        -0.22,
+        0.0,
+        0.0,
+        0.0,
+        -0.7070917813290788,
+        0.0,
+        -0.707121780725831
+      ],
+      "grasp_arm2_pose_object": [
+        0.22,
+        0.0,
+        0.0,
+        0.7070917813290788,
+        0.0,
+        -0.707121780725831,
+        0.0
+      ],
+      "initialization": "nominal_priors",
+      "online_adaptation_enabled": false
+    },
+    "trajectory": {
+      "type": "circle",
+      "duration_s": 8.0,
+      "circle_radius_m": 0.025,
+      "circle_period_s": 2.0,
+      "square_half_width_m": 0.025,
+      "line_amplitude_m": 0.035,
+      "figure8_amplitude_m": 0.023,
+      "lift_height_m": 0.1,
+      "available_types": [
+        "circle",
+        "square",
+        "line_y",
+        "line_z",
+        "figure8"
+      ]
+    },
+    "disturbance": {
+      "frequency_Hz": 1.0,
+      "duration_s": 6.0,
+      "amplitude": [
+        0.012,
+        0.008,
+        0.01,
+        0.04,
+        0.04,
+        0.05
+      ],
+      "affected_DOFs": [
+        "x",
+        "y",
+        "z",
+        "rx",
+        "ry",
+        "rz"
+      ],
+      "start_time_s": 26.0,
+      "end_time_s": 32.0,
+      "recovery_duration_s": 4.0
+    },
+    "contact_observer": {
+      "wrench_order": [
+        "Fx",
+        "Fy",
+        "Fz",
+        "Tx",
+        "Ty",
+        "Tz"
+      ],
+      "frame": "world",
+      "reference_point": "EEF_grasp_site",
+      "sensor_to_EEF_transform_source": "calibrated_MJCF_sites",
+      "filter_enabled": false,
+      "filter_cutoff_Hz": 0.0,
+      "contact_force_threshold_N": 0.0
+    },
+    "closed_loop_protocol": {
+      "grasp_site_names": [
+        "grasp_on_object_1",
+        "grasp_on_object_2"
+      ],
+      "gripper_open_rad": 0.0,
+      "gripper_closed_rad": -0.4,
+      "gripper_torque_kp_Nm_per_rad": 18.0,
+      "gripper_torque_kd_Nms_per_rad": 0.9,
+      "mount_stiffness": [
+        50000.0,
+        50000.0,
+        70000.0,
+        5000.0,
+        5000.0,
+        4000.0
+      ],
+      "mount_disturbance_force_source": "mount_reference_times_frozen_MJCF_jnt_stiffness",
+      "checkpoint_filename": "checkpoint_8p5s.npz",
+      "pregrasp": {
+        "strategy": "closed_loop_computed_torque_ik_hold_align_close",
+        "hold_s": 1.0,
+        "align_s": 6.0,
+        "close_s": 1.5
+      }
+    },
+    "safety": {
+      "joint_torque_limit_Nm": 80.0,
+      "torque_limit_enabled": false,
+      "torque_rate_limit_Nm_s": 250.0,
+      "torque_rate_limit_enabled": false,
+      "power_limit_W": null,
+      "power_limit_enabled": false,
+      "abort_internal_force_N": 80.0,
+      "abort_internal_torque_Nm": 20.0,
+      "recovery_error_threshold_m": 0.002,
+      "recovery_sustain_time_s": 0.1
+    },
+    "visualization_logging": {
+      "enable_live_viewer_default": true,
+      "save_timeseries": true,
+      "save_plots": true,
+      "plot_dpi": 160,
+      "log_every_ticks": 1,
+      "viewer_camera": {
+        "lookat_m": [
+          0.0,
+          0.4,
+          0.2
+        ],
+        "distance_m": 2.4,
+        "azimuth_deg": 90.0,
+        "elevation_deg": -20.0
+      },
+      "output_directory": "results/deployable_common_pd_v1",
+      "figure_output_directory": "fig/deployable_common_pd_v1"
+    }
+  },
+  "output_directory": "results/deployable_common_pd_v1_1",
+  "figure_output_directory": "fig/deployable_common_pd_v1_1"
+}

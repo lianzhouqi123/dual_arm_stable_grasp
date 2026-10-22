@@ -1,0 +1,36 @@
+{
+  "pass": true,
+  "mode": "from_zero",
+  "controller": "pregrasp computed-torque IK runtime",
+  "simulated_step_count": 8500,
+  "simulated_end_time_s": 8.500000000000728,
+  "grasp_site_position_errors_m": [
+    7.720885382643644e-07,
+    9.516354528530418e-07
+  ],
+  "gripper_close_command_rad": -0.4,
+  "align_joint_target_rad": [
+    [
+      -2.4442393659729333e-05,
+      -0.8794569252716826,
+      -1.6467113499382944,
+      -2.9164531664793714e-05,
+      0.9569008173056606,
+      4.5332143642440315e-05
+    ],
+    [
+      -2.3067559968392715e-05,
+      -0.8793714812239286,
+      -1.6467176500212795,
+      -2.748888174552988e-05,
+      0.9567440512135601,
+      5.574498868998745e-05
+    ]
+  ],
+  "endpoint_qpos_hash_sha256": "0c88b2bff3084747905a6443ab6e433d391111e99b0efedd3fdbea23c9085464",
+  "endpoint_qvel_hash_sha256": "6dccab673eae80a03de026b03698b34aff429cba5ed13d124f911ce1153edf5e",
+  "weld_activated_after_precontroller": true,
+  "finite": true,
+  "plant_mismatch_applied": false,
+  "plant_mismatch_hash_sha256": "disabled"
+}

@@ -484,9 +484,9 @@
                solimp="0.95 0.99 0.001" solref="0.001 1"/>
 
         <weld name="grasp_weld_left" site1="end_effector_left" site2="grasp_on_object_1" torquescale="1"
-              active="false" solimp="0.98 0.995 0.001" solref="0.005 1"/>
+              active="false" solimp="0.98 0.995 0.001" solref="0.0158113883008419 1"/>
         <weld name="grasp_weld_left_2" site1="end_effector_left_2" site2="grasp_on_object_2" torquescale="1"
-              active="false" solimp="0.98 0.995 0.001" solref="0.005 1"/>
+              active="false" solimp="0.98 0.995 0.001" solref="0.0158113883008419 1"/>
     </equality>
 
     <contact>

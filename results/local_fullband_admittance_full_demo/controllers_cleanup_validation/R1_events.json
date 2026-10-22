@@ -1,0 +1,24 @@
+[
+  {
+    "arm": 0,
+    "events": [
+      {
+        "event": "R1_BYPASSED",
+        "tick": 0
+      }
+    ],
+    "recovery_history": [],
+    "segments": []
+  },
+  {
+    "arm": 1,
+    "events": [
+      {
+        "event": "R1_BYPASSED",
+        "tick": 0
+      }
+    ],
+    "recovery_history": [],
+    "segments": []
+  }
+]

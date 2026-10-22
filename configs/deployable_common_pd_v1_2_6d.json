@@ -1,0 +1,48 @@
+{
+  "version": "DEPLOYABLE_COMMON_PD_V1_2",
+  "baseline": "V1_1_RELATIVE_COMPLIANCE_PASS",
+  "experiment": "DIRECT_6D_RELATIVE_COMPLIANCE",
+  "relative_compliance": {
+    "wrench_order": ["Fx", "Fy", "Fz", "Tx", "Ty", "Tz"],
+    "wrench_ordering": "fixed global arm0-arm1",
+    "tx_primitive": {
+      "frozen": true,
+      "wrench_sign": -1.0
+    },
+    "initial_guess": {
+      "deadzone": [0.1, 0.1, 0.1, 0.02, 0.03, 0.03],
+      "lowpass_cutoff_hz": [20.0, 20.0, 20.0, 30.0, 20.0, 20.0],
+      "admittance_mass": [100.0, 100.0, 100.0, 0.002, 0.2, 0.2],
+      "bandwidth_hz": [3.0, 3.0, 3.0, 5.0, 3.0, 3.0],
+      "damping_ratio": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+      "kp_relative": [0.04, 4.0, 4.0, 1.4, 0.02, 0.02],
+      "kd_relative": [0.0025, 0.029, 0.029, 0.05, 0.002, 0.002],
+      "displacement_limit": [0.005, 0.005, 0.005, 0.05, 0.03, 0.03],
+      "velocity_limit": [0.02, 0.02, 0.02, 0.2, 0.1, 0.1]
+    },
+    "parameter_note": "Tx is bit-for-bit V1.1 frozen. The five new axes use a safety-only attenuation after non-qualifying pilots exposed sustained new-axis saturation: 3 Hz diagonal admittance, increased virtual mass/inertia, and very weak relative PD. No physical-internal benefit metric was used to select these values."
+  },
+  "qualification_limits": {
+    "significant_group_ratio_max": 0.95,
+    "group_not_worse_ratio_max": 1.1,
+    "redistribution_group_ratio_min": 1.05,
+    "redistribution_axis_ratio_min": 1.25,
+    "redistribution_force_increase_min_N": 0.05,
+    "redistribution_torque_increase_min_Nm": 0.01,
+    "tracking_ratio_max": 1.1,
+    "rx_ratio_max": 1.1,
+    "relative_command_ratio_max": 0.25,
+    "distributed_delta_u_R_peak_max": 0.1,
+    "common_leak_peak_max": 0.05,
+    "saturation_duty_max": 0.1,
+    "saturation_episode_max_s": 0.5,
+    "joint_torque_peak_max_Nm": 80.0,
+    "phase_interior_torque_rate_peak_max_Nm_s": 250.0
+  },
+  "diagnostics": {
+    "frf_gate_role": "diagnostic_only",
+    "relative_pose_tracking_gate": false,
+    "raw_mixed_unit_6d_norm_gate": false,
+    "physical_truth_role": "offline_evaluation_only"
+  }
+}

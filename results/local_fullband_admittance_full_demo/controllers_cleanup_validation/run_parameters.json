@@ -1,0 +1,309 @@
+{
+  "ROOT": "/home/yinwz4/vscode_project/dual_arm_stable_grasp",
+  "CONTROL_DT": 0.001,
+  "SIM_DURATION_S": 36.0,
+  "PREGRASP_DURATION_S": 8.5,
+  "ACTIVE_START_TICK": 8500,
+  "LOCAL_CONTROL_RATE_HZ": 1000.0,
+  "COMM_RATE_HZ": 100.0,
+  "COMM_PERIOD_TICKS": 10,
+  "COMM_SMOOTH_TICKS": 5,
+  "RANDOM_SEED": 20260917,
+  "PHASE_NAMES": [
+    "hold",
+    "align",
+    "close",
+    "weld_hold",
+    "lift",
+    "final_hold",
+    "circle",
+    "compliance_release",
+    "disturbance",
+    "recovery"
+  ],
+  "PHASE_DURATIONS_S": [
+    1.0,
+    6.0,
+    1.5,
+    1.0,
+    5.0,
+    2.5,
+    8.0,
+    1.0,
+    6.0,
+    4.0
+  ],
+  "LF_ENABLED": false,
+  "LOCAL_ADMITTANCE_ENABLED": true,
+  "LOCAL_HIGHPASS_ENABLED": false,
+  "ADMITTANCE_INPUT_MODE": "FULL",
+  "HF_INPUT_SIGN": -1.0,
+  "HF_RHO": 0.6,
+  "HF_DISPLACEMENT_M_RAD": [
+    4e-05,
+    4e-05,
+    4e-05,
+    0.0002,
+    0.0002,
+    0.0002
+  ],
+  "HF_VELOCITY_M_S_RAD_S": [
+    0.00502654824574367,
+    0.00502654824574367,
+    0.00502654824574367,
+    0.025132741228718346,
+    0.025132741228718346,
+    0.025132741228718346
+  ],
+  "HF_WRENCH_SCALE": [
+    0.8552789194578617,
+    0.22215505787083498,
+    0.070353471219154,
+    0.042639166479500945,
+    0.1021145914120186,
+    0.0669240316753308
+  ],
+  "HF_M": [
+    27.080585144940695,
+    7.034066692376577,
+    2.2275928053974465,
+    0.270015676076608,
+    0.646648204313714,
+    0.42380138146636387
+  ],
+  "HF_D": [
+    6806.0933877006855,
+    1767.8537796504727,
+    559.8551354100877,
+    67.86234114530824,
+    162.52041985031963,
+    106.51290452767473
+  ],
+  "HF_K0": [
+    26727.466233058178,
+    6942.345558463592,
+    2198.545975598563,
+    266.49479049688085,
+    638.2161963251161,
+    418.2751979708175
+  ],
+  "HF_KE": [
+    240547.1960975236,
+    62481.11002617233,
+    19786.91378038707,
+    2398.4531144719276,
+    5743.9457669260455,
+    3764.476781737357
+  ],
+  "R1_ENABLED": false,
+  "R1_C2_CHECKS_ENABLED": false,
+  "R1_QUALIFY_SAMPLES": 10,
+  "R1_RAMP_DURATION_S": 0.2,
+  "R1_RECOVERY_DURATION_S": 0.05,
+  "R1_CONTACT_MIN_FORCE_N": 0.05,
+  "R1_CONTACT_MAX_WRENCH": [
+    50.0,
+    50.0,
+    50.0,
+    5.0,
+    5.0,
+    5.0
+  ],
+  "R1_QUALIFIED_PHASES": [
+    "weld_hold",
+    "lift",
+    "final_hold",
+    "circle",
+    "compliance_release",
+    "disturbance",
+    "recovery"
+  ],
+  "R1_OBSERVER_PHASE_TOLERANCE_S": 1e-09,
+  "R1_C2_RELATIVE_TOLERANCE": 1.4210854715202004e-14,
+  "R1_RECOVERY_CLOCK_TOLERANCE_S": 1e-15,
+  "JOINT_TORQUE_LIMIT_NM": 80.0,
+  "TASK_TRANSLATION_TOLERANCE_M": 0.003,
+  "TASK_ROTATION_TOLERANCE_RAD": 0.03490658503988659,
+  "PRIMARY_KP": [
+    8.0,
+    2000.0,
+    2000.0,
+    4.0,
+    4.0,
+    4.0
+  ],
+  "PRIMARY_KD": [
+    5.0,
+    29.0,
+    29.0,
+    2.0,
+    2.0,
+    2.0
+  ],
+  "NTSMC_ALPHA": 0.6,
+  "NTSMC_EPSILON": 0.05,
+  "NTSMC_ERROR_SCALE": [
+    0.01,
+    0.01,
+    0.01,
+    0.1,
+    0.1,
+    0.1
+  ],
+  "NTSMC_LAMBDA_1": [
+    1.36,
+    58.62068965517242,
+    58.62068965517242,
+    1.7,
+    1.7,
+    1.7
+  ],
+  "NTSMC_LAMBDA_2": [
+    0.07241011603854196,
+    3.121125691316464,
+    3.121125691316464,
+    0.09051264504817744,
+    0.09051264504817744,
+    0.09051264504817744
+  ],
+  "NTSMC_KR": [
+    5.0,
+    29.0,
+    29.0,
+    2.0,
+    2.0,
+    2.0
+  ],
+  "NTSMC_KS": [
+    0.005,
+    0.15,
+    0.15,
+    0.0025,
+    0.0025,
+    0.0025
+  ],
+  "NTSMC_PHI": [
+    0.02,
+    0.05,
+    0.05,
+    0.06,
+    0.06,
+    0.06
+  ],
+  "SELF_REACH_CUTOFF_HZ": 3.0,
+  "SELF_JACOBIAN_DAMPING": 0.03,
+  "NOMINAL_PAYLOAD_INERTIA_KG_M2": [
+    0.02,
+    0.02,
+    0.02
+  ],
+  "RBF_CONFIG_PATH": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/configs/rbf_v3_frozen_config.json",
+  "CALIBRATION_PATH": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/configs/rbf_v3_grasp_calibration.json",
+  "TRAJECTORY_TYPE": "circle",
+  "CIRCLE_RADIUS_M": 0.025,
+  "CIRCLE_PERIOD_S": 2.0,
+  "LIFT_HEIGHT_M": 0.1,
+  "DISTURBANCE_FREQUENCY_HZ": 1.0,
+  "DISTURBANCE_START_S": 26.0,
+  "DISTURBANCE_END_S": 32.0,
+  "DISTURBANCE_AMPLITUDE": [
+    0.012,
+    0.008,
+    0.01,
+    0.04,
+    0.04,
+    0.05
+  ],
+  "BURST_ENABLED": true,
+  "BURST_START_S": 29.0,
+  "BURST_SEED": 20261012,
+  "BURST_CUTOFF_HZ": 20.0,
+  "BURST_SIGMA_M": 0.00012,
+  "BURST_TOTAL_SAMPLES": 500,
+  "BURST_ACTIVE_SAMPLES": 250,
+  "BURST_RAMP_SAMPLES": 20,
+  "PREGRASP_KP": 6500.0,
+  "PREGRASP_DAMPING_RATIO": 0.32,
+  "PREGRASP_GRIPPER_CLOSED": -0.4,
+  "PREGRASP_GRIPPER_KP": 18.0,
+  "PREGRASP_GRIPPER_KD": 0.9,
+  "PREGRASP_IK_TCP_M": 0.3612,
+  "PREGRASP_ARM_QPOS_DEG": [
+    0.0,
+    -40.0,
+    -120.0,
+    0.0,
+    70.0,
+    0.0
+  ],
+  "PREGRASP_BASE_QPOS": [
+    [
+      -1.0,
+      0.0,
+      0.0
+    ],
+    [
+      1.0,
+      0.0,
+      3.141592653589793
+    ]
+  ],
+  "MOUNT_STIFFNESS": [
+    50000.0,
+    50000.0,
+    70000.0,
+    5000.0,
+    5000.0,
+    4000.0
+  ],
+  "XML_PATH": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/developsuit/assets/robots/mobile_robot.xml",
+  "INTERNAL_MOMENT_WEIGHT": 4.523821833545546,
+  "COMMON_SOFT_WELL": [
+    0.0004747360246577246,
+    0.0002730348294760557,
+    0.0004311883449993698,
+    0.019961308949485012,
+    0.0015406911760730952,
+    0.002233523134438545
+  ],
+  "COMMON_HARD_WELL": [
+    0.0009216107337679949,
+    0.000823913997424283,
+    0.0020525340632215894,
+    0.027211633775407574,
+    0.002269230160504479,
+    0.0037805744883252393
+  ],
+  "INTERNAL_SOFT_WELL": [
+    6.295956737642162,
+    1.6843413992661496,
+    0.21503975246811868,
+    0.2987013615214263,
+    0.7296415995702394,
+    1.386967924328001
+  ],
+  "INTERNAL_HARD_WELL": [
+    9.303907752266765,
+    3.0064845594039453,
+    2.276106806929663,
+    0.47324671300075527,
+    1.9983375453518304,
+    2.1712766692261076
+  ],
+  "EVALUATION_PHASES": [
+    "circle",
+    "disturbance"
+  ],
+  "TAKEOVER_EVALUATION_PHASE": "weld_hold",
+  "ENABLE_LIVE_VIEWER": true,
+  "SAVE_TIMESERIES": true,
+  "SAVE_PLOTS": true,
+  "PLOT_DPI": 160,
+  "PLOT_FONT": "Noto Sans CJK SC",
+  "CHUNK_SIZE": 1000,
+  "FAST_PREALLOCATE_LOG": true,
+  "OUTPUT_DIRECTORY": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/results/local_fullband_admittance_full_demo",
+  "FIG_DIRECTORY": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/fig/local_fullband_admittance_full_demo",
+  "RHO": 0.6,
+  "FAST_MODE": true
+}

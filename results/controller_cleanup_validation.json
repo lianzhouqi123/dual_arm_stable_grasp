@@ -1,0 +1,432 @@
+{
+  "deleted_controller_count": 20,
+  "remaining_controller_count": 10,
+  "deleted_controller_files": [
+    "developsuit/controllers/adaptive_reduced_virtual_reference_regulator_v1.py",
+    "developsuit/controllers/common_ntsmc.py",
+    "developsuit/controllers/common_ntsmc_evaluation.py",
+    "developsuit/controllers/deployable_common_pd.py",
+    "developsuit/controllers/local_potential_gradient_tradeoff_regulator_v2.py",
+    "developsuit/controllers/local_rbf_evaluation.py",
+    "developsuit/controllers/local_rbf_residual.py",
+    "developsuit/controllers/local_rbf_residual_v2.py",
+    "developsuit/controllers/local_rbf_v2_evaluation.py",
+    "developsuit/controllers/pinocchio_nominal_backend.py",
+    "developsuit/controllers/potential_based_performance_compliance_regulator_v1.py",
+    "developsuit/controllers/reach_bandlimited_self_inertia_v3.py",
+    "developsuit/controllers/relative_compliance_layer.py",
+    "developsuit/controllers/relative_internal_admittance_6d.py",
+    "developsuit/controllers/structurally_corrected_virtual_reference_tradeoff_v4.py",
+    "developsuit/controllers/v1_2_6d_evaluation.py",
+    "developsuit/controllers/v1_2_qualification.py",
+    "developsuit/controllers/v3_adaptive_arm_execution_v1.py",
+    "developsuit/controllers/v3_local_arm_residual_adaptation_v2.py",
+    "developsuit/controllers/virtual_reference_common_performance_tank_v5.py"
+  ],
+  "deleted_controller_cache_count": 36,
+  "remaining_controller_files": [
+    "c2_interval_bounds.py",
+    "common_centered_eef_admittance_v1.py",
+    "fixed_shape_numerics.py",
+    "local_admittance_primitives.py",
+    "local_admittance_r1_reference.py",
+    "local_admittance_r1_settings.py",
+    "local_fullband_admittance_fast.py",
+    "local_fullband_admittance_reference.py",
+    "rbf_v3.py",
+    "tick_dynamics_cache.py"
+  ],
+  "estimator_export_redirect": "deployable_common_pd -> rbf_v3",
+  "estimator_implementation_AST_identical": [
+    "NominalPayloadGraspEstimator",
+    "PayloadGraspEstimate",
+    "grasp_blocks_from_points",
+    "_array",
+    "_compose_pose",
+    "_inverse_pose"
+  ],
+  "full_run_arrays": {
+    "pregrasp_timeseries.npz": {
+      "time": {
+        "exact_equal": true,
+        "shape": [
+          8500
+        ]
+      },
+      "global_index": {
+        "exact_equal": true,
+        "shape": [
+          8500
+        ]
+      },
+      "qpos": {
+        "exact_equal": true,
+        "shape": [
+          8500,
+          49
+        ]
+      },
+      "qvel_full": {
+        "exact_equal": true,
+        "shape": [
+          8500,
+          48
+        ]
+      },
+      "object_pose": {
+        "exact_equal": true,
+        "shape": [
+          8500,
+          7
+        ]
+      },
+      "tau_applied": {
+        "exact_equal": true,
+        "shape": [
+          8500,
+          12
+        ]
+      }
+    },
+    "generated_task_schedule.npz": {
+      "time": {
+        "exact_equal": true,
+        "shape": [
+          36000
+        ]
+      },
+      "phase_id": {
+        "exact_equal": true,
+        "shape": [
+          36000
+        ]
+      },
+      "desired_pose": {
+        "exact_equal": true,
+        "shape": [
+          36000,
+          7
+        ]
+      },
+      "desired_twist": {
+        "exact_equal": true,
+        "shape": [
+          36000,
+          6
+        ]
+      },
+      "desired_acceleration": {
+        "exact_equal": true,
+        "shape": [
+          36000,
+          6
+        ]
+      },
+      "mount_reference": {
+        "exact_equal": true,
+        "shape": [
+          36000,
+          2,
+          6
+        ]
+      }
+    },
+    "generated_physical_burst.npz": {
+      "raw_white": {
+        "exact_equal": true,
+        "shape": [
+          500
+        ]
+      },
+      "filtered": {
+        "exact_equal": true,
+        "shape": [
+          500
+        ]
+      },
+      "envelope": {
+        "exact_equal": true,
+        "shape": [
+          500
+        ]
+      },
+      "injected": {
+        "exact_equal": true,
+        "shape": [
+          500
+        ]
+      },
+      "filter_alpha": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "seed": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "fc_Hz": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "fs_Hz": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "stationary_target_RMS_m": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "warmup_samples": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "final_filter_state": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "burst_steps": {
+        "exact_equal": true,
+        "shape": []
+      },
+      "ramp_steps": {
+        "exact_equal": true,
+        "shape": []
+      }
+    },
+    "closed_loop_timeseries.npz": {
+      "time": {
+        "exact_equal": true,
+        "shape": [
+          27500
+        ]
+      },
+      "global_index": {
+        "exact_equal": true,
+        "shape": [
+          27500
+        ]
+      },
+      "object_pose": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          7
+        ]
+      },
+      "desired_pose": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          7
+        ]
+      },
+      "object_error": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          6
+        ]
+      },
+      "tau_applied": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12
+        ]
+      },
+      "applied_rate": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12
+        ]
+      },
+      "hf_applied_reference_pose": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          7
+        ]
+      },
+      "lifecycle_state": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2
+        ]
+      },
+      "lifecycle_gamma": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2
+        ]
+      },
+      "e_internal": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          6
+        ]
+      },
+      "desired_preload_body": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "hf_residual": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "hf_force": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "hf_x": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "hf_v": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "hf_acceleration": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          6
+        ]
+      },
+      "F_contact": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12
+        ]
+      },
+      "F_I_phys": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12
+        ]
+      },
+      "F_I_world": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12
+        ]
+      },
+      "P_I": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          12,
+          12
+        ]
+      },
+      "actual_eef_pose_fresh": {
+        "exact_equal": true,
+        "shape": [
+          27500,
+          2,
+          7
+        ]
+      },
+      "V_C": {
+        "exact_equal": true,
+        "shape": [
+          27500
+        ]
+      },
+      "h_C_ratio": {
+        "exact_equal": true,
+        "shape": [
+          27500
+        ]
+      }
+    },
+    "terminal_state.npz": {
+      "qpos": {
+        "exact_equal": true,
+        "shape": [
+          49
+        ]
+      },
+      "qvel": {
+        "exact_equal": true,
+        "shape": [
+          48
+        ]
+      },
+      "qacc_warmstart": {
+        "exact_equal": true,
+        "shape": [
+          48
+        ]
+      },
+      "ctrl": {
+        "exact_equal": true,
+        "shape": [
+          20
+        ]
+      },
+      "time": {
+        "exact_equal": true,
+        "shape": []
+      }
+    }
+  },
+  "r1_enabled_samples_per_mode": 500,
+  "r1_enabled_comparisons": {
+    "fast": {
+      "fields_compared": 27,
+      "all_arrays_exact_equal": true,
+      "events_exact_equal": true
+    },
+    "audit": {
+      "fields_compared": 27,
+      "all_arrays_exact_equal": true,
+      "events_exact_equal": true
+    }
+  },
+  "full_live_simulation_s": 36,
+  "physical_steps": 36000,
+  "closed_loop_samples": 27500,
+  "all_full_run_arrays_exact_equal": true,
+  "array_fields_compared": 54,
+  "figures": 16,
+  "phase_metrics_markdown": true,
+  "all_29_remaining_project_python_sources_imported": true,
+  "no_dangling_controller_imports": true,
+  "unchanged_active_controller_sources": true,
+  "changed_remaining_source_files": [
+    "developsuit/estimators/payload_grasp_estimate.py"
+  ],
+  "baseline_snapshot": "/tmp/controller_cleanup_before_aue53ewo",
+  "result_directory": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/results/local_fullband_admittance_full_demo/controllers_cleanup_validation",
+  "figure_directory": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/fig/local_fullband_admittance_full_demo/controllers_cleanup_validation",
+  "scope": "相同当前参数的完整36秒headless任务；R1/C2启用时快速与参考审计各500个真实tick；本次未重跑viewer任务。"
+}

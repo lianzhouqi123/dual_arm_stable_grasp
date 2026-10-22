@@ -1,0 +1,9 @@
+{
+  "run_name": "controllers_cleanup_validation",
+  "data_directory": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/results/local_fullband_admittance_full_demo/controllers_cleanup_validation",
+  "generated_from_current_run": true,
+  "completed": true,
+  "physical_steps": 36000,
+  "closed_loop_samples": 27500,
+  "timeseries_sha256": "5400282fa05ee88ce6f13af8a54b8900c875d7d2f86de319e31cc1f76ca1e32a"
+}

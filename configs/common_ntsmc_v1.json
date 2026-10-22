@@ -1,0 +1,81 @@
+{
+  "version": "COMMON_NTSMC_V1",
+  "frozen_baseline": "COMMON_PD_PLUS_SELECTIVE_TX_RELATIVE_COMPLIANCE_SIGN_MINUS_ONE",
+  "controllers": ["pd", "ntsmc"],
+  "default_controller": "pd",
+  "alpha": 0.6,
+  "epsilon": 0.05,
+  "error_scale": {
+    "translation_m": [0.01, 0.01, 0.01],
+    "rotation_rad": [0.1, 0.1, 0.1]
+  },
+  "gains": {
+    "K_r": [5.0, 29.0, 29.0, 2.0, 2.0, 2.0],
+    "Lambda_1": [1.36, 58.62068965517242, 58.62068965517242, 1.7, 1.7, 1.7],
+    "Lambda_2": [0.07241011603854196, 3.121125691316464, 3.121125691316464, 0.09051264504817744, 0.09051264504817744, 0.09051264504817744],
+    "K_s": [0.005, 0.15, 0.15, 0.0025, 0.0025, 0.0025],
+    "phi": [0.02, 0.05, 0.05, 0.06, 0.06, 0.06]
+  },
+  "safety_retuning_record": {
+    "scope": "single evidence-driven adjustment; no grid search",
+    "initial_K_s": [0.1, 3.0, 3.0, 0.05, 0.05, 0.05],
+    "initial_phi": [0.01, 0.02, 0.02, 0.03, 0.03, 0.03],
+    "initial_frozen_disturbance_torque_rate_peak_Nm_s": 651.79363874068,
+    "initial_robust_term_over_common_effort_RMS": 0.8072343516118103,
+    "frozen_limit_Nm_s": 250.0,
+    "action": "reduce K_s to 5 percent and widen phi; preserve Kr/Lambda/alpha/epsilon and exact PD small-error stiffness match"
+  },
+  "disturbance_response_retuning_record": {
+    "scope": "one final directional adjustment; no grid search",
+    "safe_trial_K_s": [0.005, 0.15, 0.15, 0.0025, 0.0025, 0.0025],
+    "safe_trial_frozen_disturbance_YZ_RMS_ratio": 1.143635734003639,
+    "safe_trial_stronger_disturbance_YZ_RMS_ratio": 1.1289071105709534,
+    "safe_trial_frozen_robust_over_common_effort_RMS": 0.07832612757274446,
+    "safe_trial_frozen_torque_rate_peak_Nm_s": 114.78342878256797,
+    "action": "tested triple K_s while retaining widened phi and all terminal/PD-match parameters",
+    "tested_K_s": [0.015, 0.45, 0.45, 0.0075, 0.0075, 0.0075],
+    "tested_frozen_disturbance_YZ_RMS_ratio": 1.31158860088052,
+    "tested_frozen_torque_rate_peak_Nm_s": 130.643654057911,
+    "decision": "reject higher K_s, stop tuning, and retain the lower safe K_s because the targeted adjustment further degraded disturbance tracking"
+  },
+  "pd_match": {
+    "Kp_frozen": [8.0, 2000.0, 2000.0, 4.0, 4.0, 4.0],
+    "Kd_frozen": [5.0, 29.0, 29.0, 2.0, 2.0, 2.0],
+    "K_r_equals_Kd": true,
+    "terminal_nonlinear_small_error_stiffness_fraction": 0.15,
+    "identity": "K_r*(Lambda_1 + Lambda_2*epsilon^(alpha-1)) = Kp_frozen"
+  },
+  "disturbance_profiles": {
+    "none": {"mount_reference_scale": 0.0},
+    "frozen": {"mount_reference_scale": 1.0},
+    "stronger": {"mount_reference_scale": 1.5}
+  },
+  "theory": {
+    "claim": "practical finite-time / UUB only",
+    "continuous_interpretation": "M_C*s_dot + C_C*s = u_C_NTSMC + Delta_C",
+    "lumped_disturbance": "Delta_C=d_base+d_model+d_comm+d_closure+d_ref, ||Delta_C||<=Delta_bar_C",
+    "storage": "V_s=0.5*s^T*M_C*s",
+    "derivative": "Vdot_s=-s^T*K_r*s-s^T*K_s*sat(s/phi)+s^T*Delta_C",
+    "runtime_M_C_or_C_C_computation": false
+  },
+  "forbidden": [
+    "RBF_applied", "computed_torque", "operational_space_inertia_inverse",
+    "duplicate_payload_or_arm_feedforward", "QP", "MPC",
+    "physical_common_wrench_realization", "1kHz_cross_arm_communication",
+    "current_remote_state_bypass", "future_packet", "MuJoCo_payload_or_state_truth"
+  ],
+  "safety": {
+    "joint_torque_limit_Nm": 80.0,
+    "phase_interior_torque_rate_limit_Nm_s": 250.0
+  },
+  "comparison": {
+    "nominal_degradation_ratio_max": 1.1,
+    "B8F_degradation_ratio_max": 1.1,
+    "closed_chain_degradation_ratio_max": 1.1,
+    "effort_degradation_ratio_max": 1.25,
+    "torque_rate_degradation_ratio_max": 1.25,
+    "clear_robustness_benefit_fraction": 0.05,
+    "overrobust_common_effort_ratio": 1.25,
+    "overrobust_robust_term_ratio": 0.5
+  }
+}

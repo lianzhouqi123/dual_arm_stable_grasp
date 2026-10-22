@@ -1,0 +1,85 @@
+{
+  "dt_s": 0.001,
+  "integration": "uniform rectangular: sqrt(sum(norm_squared)*dt/(N*dt))",
+  "orientation_definition": "object_error[3:6]: shortest-arc rotation vector log(R_d @ R_o.T)",
+  "internal_source": "F_I_phys = P_I @ F_contact; object axes, moment at each EEF; preload retained",
+  "phases": {
+    "circle": {
+      "phase": "circle",
+      "samples": 8000,
+      "expected_samples": 8000,
+      "scheduled_start_s": 17.0,
+      "scheduled_end_s": 25.0,
+      "status": "complete",
+      "duration_s": 8.0,
+      "observed_first_time_s": 16.999999999997794,
+      "observed_last_time_s": 24.99900000000757,
+      "payload_position_max_m": 0.0004837066134174064,
+      "payload_orientation_max_rad": 0.021752433930825453,
+      "payload_position_max_mm": 0.4837066134174064,
+      "payload_orientation_max_deg": 1.2463226583734657,
+      "payload_position_rms_m": 0.00033005099686527715,
+      "payload_orientation_rms_rad": 0.014515990150369036,
+      "arms": [
+        {
+          "arm": 1,
+          "internal_force_rms_N": 0.7476738594686949,
+          "internal_moment_rms_Nm": 0.7985230421452284
+        },
+        {
+          "arm": 2,
+          "internal_force_rms_N": 0.7476738594686949,
+          "internal_moment_rms_Nm": 0.7913758079607688
+        }
+      ],
+      "payload_position_rms_mm": 0.33005099686527717,
+      "payload_orientation_rms_deg": 0.831704971069619
+    },
+    "disturbance": {
+      "phase": "disturbance",
+      "samples": 6000,
+      "expected_samples": 6000,
+      "scheduled_start_s": 26.0,
+      "scheduled_end_s": 32.0,
+      "status": "complete",
+      "duration_s": 6.0,
+      "observed_first_time_s": 26.000000000008793,
+      "observed_last_time_s": 31.999000000016125,
+      "payload_position_max_m": 0.00021522683181327207,
+      "payload_orientation_max_rad": 0.003540998472176992,
+      "payload_position_max_mm": 0.21522683181327207,
+      "payload_orientation_max_deg": 0.2028842677180143,
+      "payload_position_rms_m": 0.00011537867884667933,
+      "payload_orientation_rms_rad": 0.0022672296249587787,
+      "arms": [
+        {
+          "arm": 1,
+          "internal_force_rms_N": 3.8490036909989382,
+          "internal_moment_rms_Nm": 0.5304700765828387
+        },
+        {
+          "arm": 2,
+          "internal_force_rms_N": 3.8490036909989382,
+          "internal_moment_rms_Nm": 0.5539210342140947
+        }
+      ],
+      "payload_position_rms_mm": 0.11537867884667932,
+      "payload_orientation_rms_deg": 0.1299026886971665
+    }
+  },
+  "takeover_peaks": {
+    "phase": "weld_hold",
+    "samples": 1000,
+    "expected_samples": 1000,
+    "scheduled_start_s": 8.5,
+    "scheduled_end_s": 9.5,
+    "status": "complete",
+    "duration_s": 1.0,
+    "observed_first_time_s": 8.500000000000728,
+    "observed_last_time_s": 9.499000000000175,
+    "payload_position_max_m": 0.0015937974583010222,
+    "payload_orientation_max_rad": 0.0007759205330054988,
+    "payload_position_max_mm": 1.5937974583010222,
+    "payload_orientation_max_deg": 0.04445697177875638
+  }
+}
