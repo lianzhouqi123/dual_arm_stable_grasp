@@ -1,11 +1,11 @@
-"""Primary + 全频带本地六维导纳 + R1 的快速执行路径。
+"""Production G2-G5 Primary+A4 execution and archived FULL/R1 compatibility.
 
-默认配置下，控制方程、Observer 缓存相位、COMM100、R1 资格/恢复和有效边界保持不变。
-仅复用冻结控制原语，不经过实验 runtime 的审计包装链；不深拷贝任何对象。
+attach_a4 is shared by the main demo and B0--B3. The older attach method is
+retained for historical research adapters; A4 never executes its R1/REF1 path.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import mujoco
@@ -29,6 +29,10 @@ from developsuit.controllers.tick_dynamics_cache import TickArmDynamicsCache
 from developsuit.controllers import fixed_shape_numerics as numeric
 from developsuit.controllers.local_admittance_r1_settings import (
     DEFAULT_R1_SETTINGS, settings_for, validate_with_phase_tolerance,
+)
+from developsuit.controllers.relative_admittance_reference import RelativeAdmittanceReference
+from developsuit.controllers.a4_local_admittance import (
+    PowerDualAdmittance, execute_local, FACTORS, CONTROL_VERSION,
 )
 
 # 仅选择数值执行方式；不改变任何控制增益、时钟、资格或安全边界。
@@ -62,6 +66,7 @@ class FastFullBandCore(LocalHF1):
     """原 FULL/RK4/限位方程；在局部数组中计算，通过边界判断后一次提交。"""
     gamma: float = 0.
     filter_mode: str = 'FULL'
+    force_feedback_gain_multiplier: float = 1.
 
     def __post_init__(self):
         self._rk_stages = np.empty((4, 12))
@@ -78,6 +83,7 @@ class FastFullBandCore(LocalHF1):
         low = (r.copy() if self.low is None else
                self.low + (1 - np.exp(-2*np.pi*4*p.dt)) * (r-self.low))
         force = self.gamma * p.input_sign * r
+        force *= self.force_feedback_gain_multiplier
         x, v, a = self.x, self.v, self.acceleration
         if enabled:
             def rhs(t, state, buffer=None):
@@ -103,20 +109,29 @@ class FastFullBandCore(LocalHF1):
             k3 = rhs(h/2, state+h*k2/2, buffers[2])
             k4 = rhs(h, state+h*k3, buffers[3])
             raw = state + h*(k1+2*k2+2*k3+k4)/6
+            position_hit = abs(raw[:6]) > p.displacement
+            velocity_hit = abs(raw[6:]) > p.velocity
             v = np.clip(raw[6:], -p.velocity, p.velocity)
             x = np.clip(raw[:6], -p.displacement, p.displacement)
-            v[(abs(x) >= p.displacement) & (x*v > 0)] = 0
+            outward = (abs(x) >= p.displacement) & (x*v > 0)
+            v[outward] = 0
             _, gradient = self.potential(x)
             a = (force-p.D*v-gradient)/p.M
             a[(abs(x) >= p.displacement) & (x*a > 0)] = 0
             a[(abs(v) >= p.velocity) & (v*a > 0)] = 0
+            projected = bool(np.any(position_hit | velocity_hit | outward))
             bridge = quintic(self.x, self.v, self.acceleration, x, v, a, h)
             # 原 R1 对每条桥接均有此硬判断；与候选审计中重复的同一计算合并。
             _check_bridge(bridge, h, p)
         self.x, self.v, self.acceleration = x, v, a
         self.low, self.last_input, self.last_tick = low, force.copy(), tick
         self.last = dict(tick=tick, residual=r.copy(), force=force,
-                         x=x.copy(), v=v.copy(), acceleration=a.copy())
+                         x=x.copy(), v=v.copy(), acceleration=a.copy(),
+                         potential=float(self.potential(x)[0]),
+                         restoring=self.potential(x)[1].copy(),
+                         position_hit=position_hit if enabled else np.zeros(6, dtype=bool),
+                         velocity_hit=velocity_hit if enabled else np.zeros(6, dtype=bool),
+                         projected=projected if enabled else False)
         return self.last
 
 
@@ -288,15 +303,47 @@ class FastLifecycleRecovery(LifecycleRecovery):
 
 
 class FastFullBandAdmittanceController:
-    """直接执行原 Primary/Observer/RBF 与快速 R1 节点；不经过实验类继承链。"""
+    """Primary/Observer/RBF execution with production A4 or legacy local nodes."""
     fast_mode = True
 
     @classmethod
-    def attach(cls, runtime, parameters, *, r1_settings=DEFAULT_R1_SETTINGS):
+    def attach_a4(cls, runtime, parameters, *, group="B0"):
+        """Shared production/B0--B3 implementation of the frozen G2-G5 law."""
+        if group not in FACTORS:
+            raise ValueError(f"Unknown A4 factorial group: {group}")
+        if np.any(parameters.ke) or parameters.input_sign != -1.:
+            raise ValueError("A4 requires linear positive M/D/K and input sign -1")
+        if parameters.dt != .001:
+            raise ValueError("A4 requires the frozen 1 ms local clock")
+        cls.attach(runtime, parameters, r1_settings=replace(
+            DEFAULT_R1_SETTINGS, enabled=False, c2_checks_enabled=False), a4_group=group)
+        runtime.a4_enabled = True
+        runtime.ablation_id = group
+        runtime.force_reference_enabled, runtime.eef_feedback_enabled = FACTORS[group]
+        runtime.relative_reference = None
+        runtime._kinematic_scratch = mujoco.MjData(runtime.model)
+        return runtime
+
+    def kinematic_snapshot(self):
+        scratch = self._kinematic_scratch
+        mujoco.mj_copyData(scratch, self.model, self.data)
+        mujoco.mj_kinematics(self.model, scratch)
+        mujoco.mj_comPos(self.model, scratch)
+        return scratch
+
+    @classmethod
+    def attach(cls, runtime, parameters, *, r1_settings=DEFAULT_R1_SETTINGS,
+               relative_reference_settings=None, force_feedback_gain_multiplier=1.,
+               a4_group=None):
         if runtime.offset != 0:
             raise ValueError('快速控制器必须从本次预抓取结束的初态创建')
         r1_settings.validate(parameters.dt)
+        if not np.isfinite(force_feedback_gain_multiplier) or force_feedback_gain_multiplier <= 0:
+            raise ValueError('force feedback multiplier must be finite and positive')
+        if relative_reference_settings is not None and relative_reference_settings.dt != parameters.dt:
+            raise ValueError('REF1 and admittance clocks must agree')
         runtime.__class__ = cls
+        runtime.a4_enabled = a4_group is not None
         runtime.branch = 'C_eef_admittance'
         runtime.lf_enabled, runtime.hf_enabled = False, True
         runtime.r1_settings = r1_settings
@@ -306,17 +353,26 @@ class FastFullBandAdmittanceController:
             p = SimpleNamespace(**{k: v.copy() if isinstance(v, np.ndarray) else v
                                    for k, v in vars(parameters).items()})
             p.r1_settings = r1_settings  # 仅共享不可变配置，两臂可写虚拟状态仍独立。
-            runtime.hf_nodes.append(FastLifecycleRecovery(FastFullBandCore(p), arm))
+            if a4_group is not None:
+                runtime.hf_nodes.append(PowerDualAdmittance(p))
+            else:
+                core = FastFullBandCore(p, force_feedback_gain_multiplier=force_feedback_gain_multiplier)
+                runtime.hf_nodes.append(FastLifecycleRecovery(core, arm))
+        runtime.relative_reference = (None if relative_reference_settings is None else
+            RelativeAdmittanceReference(runtime.calibration['grasps'], runtime.calibration['com'],
+                                        relative_reference_settings))
         # LF 始终关闭，保留原零参考合成的浮点运算顺序，无需创建 LF 控制器。
         runtime._zero = np.zeros(6)
         runtime._natural_hz = 2.5
         runtime._plot_data = mujoco.MjData(runtime.model)
-        runtime._plot_observer = frozen.NominalWrenchEstimator(
-            frozen.ROOT / frozen.RELATIVE_ESTIMATOR_MODEL_SOURCE)
+        nominal_xml = frozen.ROOT / frozen.RELATIVE_ESTIMATOR_MODEL_SOURCE
+        runtime._plot_adapter = runtime.measurement_adapter.__class__(nominal_xml)
+        runtime._plot_observer = runtime.wrench_estimator.__class__(nominal_xml)
         if NUMERIC_CORE_ENABLED:
             runtime.controller.__class__ = numeric.FixedShapePrimary
-            runtime.wrench_estimator.__class__ = numeric.FixedShapeWrenchEstimator
-            runtime._plot_observer.__class__ = numeric.FixedShapeWrenchEstimator
+            if type(runtime.wrench_estimator) is frozen.NominalWrenchEstimator:
+                runtime.wrench_estimator.__class__ = numeric.FixedShapeWrenchEstimator
+                runtime._plot_observer.__class__ = numeric.FixedShapeWrenchEstimator
         runtime._last_plot_coordinate = None
         runtime._arm_caches = []
         if TICK_CACHE_ENABLED:
@@ -340,9 +396,10 @@ class FastFullBandAdmittanceController:
             self.smoothers[arm].receive(self.packets[1-arm], tick)
         shared = self.estimator.estimate(poses, twists, float(self.data.time))
         self.shared_rotation = frozen.quat2mat(shared.object_pose_est[3:])
-        packets = [QualificationPacketV2.decode(n.packet(tick).encode()) for n in self.hf_nodes]
-        for arm, node in enumerate(self.hf_nodes):
-            node.receive(packets[arm], packets[1-arm], tick)
+        if not getattr(self, 'a4_enabled', False):
+            packets = [QualificationPacketV2.decode(n.packet(tick).encode()) for n in self.hf_nodes]
+            for arm, node in enumerate(self.hf_nodes):
+                node.receive(packets[arm], packets[1-arm], tick)
 
     def step(self):
         tick = self.offset
@@ -350,22 +407,37 @@ class FastFullBandAdmittanceController:
         if index >= len(self.schedule['time']):
             raise RuntimeError('task exceeded 36 s')
         setup, model, data = self.setup, self.model, self.data
+        a4 = getattr(self, 'a4_enabled', False)
+        geometry = self.kinematic_snapshot() if a4 else data
         for cache in self._arm_caches:
             cache.begin_tick()
-        poses, twists, jacobians, _ = frozen._local_measurements(setup, self.bias)
-        nominal_bias = self.bias.evaluate(data)
+        poses, twists, jacobians, _ = frozen._local_measurements(
+            dict(setup, data=geometry), self.bias)
+        nominal_bias = self.bias.evaluate(geometry)
         evaluations = []
         for arm, backend in enumerate(self.bias.arms):
             root = self.bias.root_ids[arm]
             evaluations.append(backend.evaluate(
-                np.r_[data.xpos[root], data.xquat[root]],
-                frozen._body_twist_world(model, data, root),
-                data.qpos[self.bias.qpos[arm]], data.qvel[self.bias.dofs[arm]]))
+                np.r_[geometry.xpos[root], geometry.xquat[root]],
+                frozen._body_twist_world(model, geometry, root),
+                geometry.qpos[self.bias.qpos[arm]], geometry.qvel[self.bias.dofs[arm]]))
         desired_pose = np.asarray(self.schedule['desired_pose'][index])
         desired_twist = np.asarray(self.schedule['desired_twist'][index])
         desired_acc = np.asarray(self.schedule['desired_acceleration'][index])
         phase = frozen.PHASE_NAMES[int(self.schedule['phase_id'][index])]
-        contacts = self.wrench_estimator.estimate(model, data)
+        # The formal observer consumes only immutable arm-local packets.  The
+        # adapter samples the completed physical state once before control;
+        # it never forwards the nominal dual-arm model.
+        local_measurements = self.measurement_adapter.last_packets
+        if local_measurements is None:
+            raise RuntimeError('missing completed local measurement sample; initialize acquisition before control')
+        self.last_local_measurements = local_measurements
+        if a4:
+            ages = float(data.time)-np.array([p.timestamp for p in local_measurements])
+            if not (np.all(abs(ages-frozen.CONTROL_DT) < 1e-9) or
+                    (tick == 0 and np.all(abs(ages) < 1e-9))):
+                raise RuntimeError('STALE_MEASUREMENT_PHASE')
+        contacts = self.wrench_estimator.estimate(local_measurements)
         if tick % frozen.COMM_PERIOD_TICKS == 0:
             self._publish(poses, twists)
         outputs, tau_p, tau_d = [], [], []
@@ -394,8 +466,8 @@ class FastFullBandAdmittanceController:
                 weld_valid=bool(data.eq_active[setup['equality_ids'][arm]]),
                 measurement_valid=legal, numerical_valid=bool(np.isfinite(raw).all()),
                 phase_qualified=abs(now-(8.5+tick*.001)) < self.r1_settings.observer_phase_tolerance_s,
-                raw_sensor_time=now if tick == 0 else now-.001,
-                nominal_compensation_time=now, desired=desired, contact=raw)
+                raw_sensor_time=local_measurements[arm].timestamp,
+                nominal_compensation_time=local_measurements[arm].timestamp, desired=desired, contact=raw)
             node.observe(tick, raw-desired, True)
             outputs.append(output)
             tau_p.append(jacobians[arm].T @ (output['u_P']/frozen.SQRT2))
@@ -422,19 +494,58 @@ class FastFullBandAdmittanceController:
             nominal_pose, nominal_twist, nominal_acc, frozen.quat2mat(desired_pose[3:]),
             desired_twist, desired_acc, self.basis.relative_motion,
             self._zero, self._zero, self._zero)
+        relative_sample = None
+        if self.relative_reference is not None:
+            rotation = frozen.quat2mat(desired_pose[3:])
+            if tick % frozen.COMM_PERIOD_TICKS == 0:
+                # Both HF nodes have consumed this tick's own force residual.
+                # Current peer data enters REF1 only at the 100 Hz exchange.
+                self.relative_reference.receive(tick, nominal_pose, nominal_twist,
+                    self.hf_nodes, poses, twists, rotation, desired_twist[3:], desired_acc[3:])
+            relative_sample = self.relative_reference.sample(tick, nominal_pose, nominal_twist,
+                nominal_acc, rotation, desired_twist[3:], desired_acc[3:])
+            refs.update({key: relative_sample[key] for key in ('pose', 'twist', 'acceleration')})
+        executions = []
+        local_executions = []
         for arm, node in enumerate(self.hf_nodes):
-            if np.any(np.r_[node.x, node.v, node.acceleration]):
+            if not a4 and relative_sample is None and np.any(np.r_[node.x, node.v, node.acceleration]):
                 refs['pose'][arm], refs['twist'][arm], refs['acceleration'][arm] = local_function(
                     refs['pose'][arm], refs['twist'][arm], refs['acceleration'][arm],
                     node.x, node.v, node.acceleration)
             output = outputs[arm]
             probe = output['v3_probe']
-            execution = execute_incremental_arm_reference(
-                nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
-                refs['pose'][arm], refs['twist'][arm], refs['acceleration'][arm], probe['a_eef_self'],
-                evaluations[arm].mass_qq, evaluations[arm].jacobian_q,
-                evaluations[arm].frame_bias_acceleration,
-                natural_hz=self._natural_hz, jacobian_damping=self.controller.v3.jacobian_damping)
+            if a4:
+                local = execute_local(node, nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
+                    poses[arm], twists[arm], force_reference=self.force_reference_enabled,
+                    feedback=self.eef_feedback_enabled)
+                local_executions.append(local)
+                for key in ('pose', 'twist', 'acceleration'):
+                    refs[key][arm] = local[key]
+                execution = execute_incremental_arm_reference(
+                    nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
+                    nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
+                    probe['a_eef_self']+local['correction'], evaluations[arm].mass_qq,
+                    evaluations[arm].jacobian_q, evaluations[arm].frame_bias_acceleration,
+                    natural_hz=0., jacobian_damping=self.controller.v3.jacobian_damping)
+            elif relative_sample is None:
+                execution = execute_incremental_arm_reference(
+                    nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
+                    refs['pose'][arm], refs['twist'][arm], refs['acceleration'][arm], probe['a_eef_self'],
+                    evaluations[arm].mass_qq, evaluations[arm].jacobian_q,
+                    evaluations[arm].frame_bias_acceleration,
+                    natural_hz=self._natural_hz, jacobian_damping=self.controller.v3.jacobian_damping)
+            else:
+                # REF1 already contains feedforward and actual Relative P/D.
+                # Add it once to Primary and use the original damped inertia
+                # solve with zero further incremental reference feedback.
+                target = probe['a_eef_self']+relative_sample['correction'][arm]
+                execution = execute_incremental_arm_reference(
+                    nominal_pose[arm], nominal_twist[arm], nominal_acc[arm],
+                    nominal_pose[arm], nominal_twist[arm], nominal_acc[arm], target,
+                    evaluations[arm].mass_qq, evaluations[arm].jacobian_q,
+                    evaluations[arm].frame_bias_acceleration,
+                    natural_hz=0., jacobian_damping=self.controller.v3.jacobian_damping)
+            executions.append(execution)
             output['tau_static'] = output['tau_static']-probe['tau_self']+execution['tau_self']
             probe['qdd_star'] = execution['qdd_star']
         static_tau = np.concatenate([o['tau_static'] for o in outputs])
@@ -442,14 +553,17 @@ class FastFullBandAdmittanceController:
         proposals = []
         for arm, local in enumerate(self.locals):
             root = self.bias.root_ids[arm]
-            rotation = frozen.quat2mat(data.xquat[root]).T
-            base = frozen._body_twist_world(model, data, root)
+            rotation = frozen.quat2mat(geometry.xquat[root]).T
+            base = frozen._body_twist_world(model, geometry, root)
             proposals.append(local.propose(
-                q=data.qpos[self.bias.qpos[arm]], dq=data.qvel[self.bias.dofs[arm]],
+                q=geometry.qpos[self.bias.qpos[arm]], dq=geometry.qvel[self.bias.dofs[arm]],
                 qddot_star=outputs[arm]['v3_probe']['qdd_star'],
                 base_twist=np.r_[rotation@base[:3], rotation@base[3:]],
                 gravity=rotation@np.asarray(model.opt.gravity)))
         applied = applied+np.concatenate([p['tau_E'] for p in proposals])
+        if a4 and not np.isfinite(applied).all():
+            self.safety['finite'] = False
+            raise RuntimeError('NONFINITE_TORQUE_REQUEST')
         if np.max(abs(applied)) >= frozen.JOINT_TORQUE_LIMIT_NM:
             self.safety['torque_saturation'] = True
             raise RuntimeError('joint torque bound reached')
@@ -467,6 +581,14 @@ class FastFullBandAdmittanceController:
         if not data.eq_active[setup['equality_ids']].all():
             self.safety['weld'] = False
             raise RuntimeError('weld lost')
+        if a4:
+            for qpos_id, dof in zip(self.bias.qpos, self.bias.dofs):
+                joint_ids = model.dof_jntid[dof]
+                limits = model.jnt_range[joint_ids]
+                limited_joints = model.jnt_limited[joint_ids].astype(bool)
+                if np.any(limited_joints & ((data.qpos[qpos_id] < limits[:, 0]) |
+                                           (data.qpos[qpos_id] > limits[:, 1]))):
+                    raise RuntimeError('JOINT_RANGE_PROTECTION')
         if frozen._warning_count(data):
             self.safety['solver_warning'] = True
             raise RuntimeError('MuJoCo solver warning')
@@ -482,13 +604,65 @@ class FastFullBandAdmittanceController:
             object_pose=object_pose, desired_pose=desired_pose.copy(),
             object_error=frozen._pose_error(desired_pose, object_pose),
             tau_applied=applied.copy(), applied_rate=(applied-self.previous)/frozen.CONTROL_DT,
+            nominal_eef_pose=nominal_pose.copy(), nominal_eef_twist=nominal_twist.copy(),
+            nominal_eef_acceleration=nominal_acc.copy(),
             hf_applied_reference_pose=refs['pose'],
+            hf_applied_reference_twist=refs['twist'],
+            hf_applied_reference_acceleration=refs['acceleration'],
             lifecycle_state=np.array([STATES.index(n.state) for n in self.hf_nodes]),
             lifecycle_gamma=np.array([n.gamma for n in self.hf_nodes]),
             **self._last_plot_coordinate)
         for key in ('residual', 'force', 'x', 'v', 'acceleration'):
             row['hf_'+key] = np.asarray([n.last[key] for n in self.hf_nodes])
+        if a4:
+            primary = np.asarray([o['v3_probe']['a_eef_self'] for o in outputs])
+            corrections = np.asarray([e['correction'] for e in local_executions])
+            targets = np.asarray([e['a_eef_self'] for e in executions])
+            row.update(control_version=CONTROL_VERSION, geometry_time=float(geometry.time),
+                observer_measurement_time=np.array([p.timestamp for p in local_measurements]),
+                measurement_feedback_age=ages, actual_eef_pose_fresh=poses.copy(),
+                actual_eef_twist=twists.copy(), eef_jacobian_world=jacobians.copy(),
+                pinocchio_eef_jacobian=np.array([e.jacobian_q for e in evaluations]),
+                primary_eef_acceleration=primary, secondary_eef_acceleration=corrections,
+                execution_eef_acceleration=targets, command_reconstruction_error=targets-primary-corrections,
+                qdd_star=np.asarray([e['qdd_star'] for e in executions]), a_eef_self=targets,
+                requested_torque=applied.copy(), applied_torque_readback=data.ctrl[setup['arm_actuators']].copy(),
+                force_reference_enabled=int(self.force_reference_enabled), eef_feedback_enabled=int(self.eef_feedback_enabled),
+                communication_epoch=tick//10*10, communication_packet_age_s=(tick%10)*.001,
+                old_REF1_delta=np.zeros((2, 6)), old_Common_projection_delta=np.zeros((2, 6)),
+                internal_JTF_torque=np.zeros(12), LF_torque=np.zeros(12),
+                ODE_residual=np.array([n.last['ODE_residual'] for n in self.hf_nodes]))
+            for key in local_executions[0]:
+                row['a4_'+key] = np.asarray([e[key] for e in local_executions])
+            # Official Observer contacts and the true current grasp geometry;
+            # Physical Internal is evaluation only, never the local input.
+            rotation = np.asarray(geometry.xmat[setup['object_body']]).reshape(3, 3)
+            com = geometry.xipos[setup['object_body']]
+            points = (rotation.T@(geometry.site_xpos[setup['site_ids']]-com).T).T
+            grasp = np.hstack(grasp_blocks_from_points(np.zeros(3), points))
+            projector = np.eye(12)-grasp.T@np.linalg.solve(grasp@grasp.T, grasp)
+            contact = np.array([np.r_[rotation.T@w[:3], rotation.T@w[3:]] for w in contacts]).ravel()
+            internal = projector@contact
+            row.update(F_contact=contact, F_I_phys=internal, P_I=projector,
+                physical_common_wrench=grasp@contact,
+                F_I_world=np.array([np.r_[rotation@w[:3], rotation@w[3:]]
+                                    for w in internal.reshape(2, 6)]).ravel())
+        if relative_sample is not None:
+            row.update({'ref1_'+key: value for key, value in relative_sample.items()
+                        if key not in ('pose', 'twist', 'acceleration')})
+            row['ref1_epoch'] = self.relative_reference.epoch
+            row['force_input_before_multiplier'] = np.asarray([
+                n.core.gamma*n.parameters.input_sign*n.last['residual'] for n in self.hf_nodes])
+            row['qdd_star'] = np.asarray([e['qdd_star'] for e in executions])
+            row['a_eef_self'] = np.asarray([e['a_eef_self'] for e in executions])
+        measurement_qpos, measurement_qvel = data.qpos.copy(), data.qvel.copy()
+        measurement_time = float(data.time)
         mujoco.mj_step(model, data)
+        # Euler mj_step leaves F/T, cacc and body poses at the interval start.
+        # Cache them together with that same q/dq; do not forward the new state.
+        self.measurement_adapter.collect_local_measurement_packets(
+            model, data, sample_qpos=measurement_qpos, sample_qvel=measurement_qvel,
+            sample_time=measurement_time)
         self.previous, self.offset = applied.copy(), tick+1
         return row
 
@@ -500,10 +674,9 @@ class FastPlotRecorder:
         model, setup = runtime.model, runtime.setup
         scratch = runtime._plot_data
         mujoco.mj_copyData(scratch, model, runtime.data)
-        mujoco.mj_forward(model, scratch)
         observer = runtime._plot_observer
-        mujoco.mj_copyData(observer.data, observer.model, runtime.wrench_estimator.data)
-        world = observer.estimate(model, scratch)
+        plot_packets = runtime._plot_adapter.collect_local_measurement_packets(model, scratch)
+        world = observer.estimate(plot_packets)
         body = setup['object_body']
         rotation = np.asarray(scratch.xmat[body]).reshape(3, 3)
         com = np.asarray(scratch.xipos[body])
@@ -526,6 +699,8 @@ class FastPlotRecorder:
 
     @classmethod
     def step(cls, runtime):
+        if getattr(runtime, 'a4_enabled', False):
+            return runtime.step()
         plot = cls.sample(runtime)
         row = runtime.step()
         row.update(plot)

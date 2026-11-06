@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Primary + 每臂全频带六维导纳 + R1：从零真实仿真36秒，结束后绘制当次结果。
+"""B0 / G2-G5 Primary + A4 linear power-dual local EEF P/D control.
 
-运行：python demo/demo_local_fullband_admittance_full_demo.py --headless
-显示：python demo/demo_local_fullband_admittance_full_demo.py --viewer
-默认使用快速模式；--audit-mode 保留本地导纳/R1候选与恢复审计，独立于历史实验。
-本文件不加载历史轨迹或仿真快照；每次运行使用独立的结果/图片子目录。
+Primary communicates at 100 Hz; each arm runs A4 at 1 kHz. The default full
+run starts from zero; record saves fresh Circle/Disturbance checkpoints.
 """
 from __future__ import annotations
 
@@ -29,44 +27,68 @@ for directory in (ROOT,):
         sys.path.insert(0, str(directory))
 
 # ============================================================
-# 冻结研究基线超参数；六维轴序均为 [x, y, z, Rx, Ry, Rz]
+# B0 / G2-G5冻结参数；六维轴序 [x, y, z, Rx, Ry, Rz]
 # “冻结”是研究比较基线，不表示已获得实物部署或充分鲁棒性资格。
 # ============================================================
 
 # A. 仿真时钟、任务阶段与运行模式
-FAST_MODE = True  # 快速模式：控制方案相同，移除非控制审计；仅记录现有16张图所需数据
+FAST_MODE = True  # B0正式执行路径；记录16张图及本地A4诊断量
 CONTROL_DT = 0.001  # 真实MuJoCo积分与本地控制周期，s；严格每次推进1ms
-SIM_DURATION_S = 36.0  # 完整任务总时长，s；不提供缩短任务或回放模式
+SIM_DURATION_S = 36.0  # 完整任务时间轴，s；阶段模式保留原全局时间，只执行指定阶段
 PREGRASP_DURATION_S = 8.5  # 从零完成hold/align/close后建立grasp weld，s
 ACTIVE_START_TICK = 8500  # Primary/本地导纳在焊接后接管的全局tick
 LOCAL_CONTROL_RATE_HZ = 1000.0  # 每臂本地控制频率，Hz
-COMM_RATE_HZ = 100.0  # 保留原Primary通信与R1资格包；不是LF协同控制
+COMM_RATE_HZ = 100.0  # 仅Primary跨臂运动测量通信
 COMM_PERIOD_TICKS = 10  # 原100Hz通信间隔，tick
 COMM_SMOOTH_TICKS = 5  # 原Primary跨臂测量包因果平滑长度，tick
 RANDOM_SEED = 20260917  # 原初态与控制器随机数种子
 PHASE_NAMES = ("hold", "align", "close", "weld_hold", "lift", "final_hold", "circle", "compliance_release", "disturbance", "recovery")
 PHASE_DURATIONS_S = (1.0, 6.0, 1.5, 1.0, 5.0, 2.5, 8.0, 1.0, 6.0, 4.0)  # 共36秒
+START_MODE = "full"  # full：从零36s；circle：仅17–25s；disturbance：仅26–32s；record：从零36s并保存两个阶段初态
+STAGE_STATE_DIRECTORY = ROOT / "results/local_fullband_admittance_full_demo/stage_start_states"
+STAGE_STATE_SET = "latest"  # latest：最近完整record；也可填写record运行的run-name来固定初态
+# 阶段模式保留MuJoCo、RBF权重/积分、reaching、A4导纳x/v/a及正式Observer缓存。
+# 当前顶部控制参数重新生效，不用保存时的增益覆盖它们；快照/当前参数分别写入当次结果。
 
-# B. 控制结构：关闭协同LF，使用完整本地Physical Contact Residual
+# B. A4线性六维功率对偶导纳；位移/速度经验界只监测，不裁剪
 LF_ENABLED = False  # 不创建LF优化器、不提交LF target、不增加LF直接力矩
 LOCAL_ADMITTANCE_ENABLED = True  # 启用每臂独立的本地六维导纳
 LOCAL_HIGHPASS_ENABLED = False  # 不将4Hz高通残差用于驱动
-ADMITTANCE_INPUT_MODE = "FULL"  # 驱动力=-gamma_R1*完整本臂补偿后接触残差
+ADMITTANCE_INPUT_MODE = "FULL"  # 驱动力=-diag(I,J_left(rho)).T @ 完整本臂接触残差
+ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER = 1.0  # A4功率对偶输入，g_F=1
 HF_INPUT_SIGN = -1.0  # 原Physical Contact Residual到导纳驱动力的符号
 HF_RHO = 0.60  # 原非线性恢复阈值；不是R75消融版本
-HF_DISPLACEMENT_M_RAD = (4e-5, 4e-5, 4e-5, 2e-4, 2e-4, 2e-4)  # 40μm / 0.2mrad
-HF_VELOCITY_M_S_RAD_S = (0.00502654824574367, 0.00502654824574367, 0.00502654824574367, 0.025132741228718346, 0.025132741228718346, 0.025132741228718346)  # 原绝对速度帽，独立显式保存
+HF_DISPLACEMENT_M_RAD = (4e-4, 4e-4, 4e-4, 2e-3, 2e-3, 2e-3)  # 历史位移经验值，仅监测，不参与A4积分或执行裁剪
+HF_VELOCITY_M_S_RAD_S = (0.00502654824574367, 0.00502654824574367, 0.00502654824574367, 0.025132741228718346, 0.025132741228718346, 0.025132741228718346)  # 历史速度经验值，仅监测
 HF_WRENCH_SCALE = (0.8552789194578617, 0.22215505787083498, 0.070353471219154, 0.042639166479500945, 0.1021145914120186, 0.0669240316753308)  # 冻结六轴wrench标度
-HF_M = (27.080585144940695, 7.034066692376577, 2.2275928053974465, 0.270015676076608, 0.646648204313714, 0.42380138146636387)  # 原虚拟质量/转动惯量
-HF_D = (6806.0933877006855, 1767.8537796504727, 559.8551354100877, 67.86234114530824, 162.52041985031963, 106.51290452767473)  # 原六轴阻尼
-HF_K0 = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)  # 原基础恢复刚度
-HF_KE = (240547.1960975236, 62481.11002617233, 19786.91378038707, 2398.4531144719276, 5743.9457669260455, 3764.476781737357)  # 原非线性恢复系数，ke=9*k0
+# HF_M = (27.080585144940695, 7.034066692376577, 2.2275928053974465, 0.270015676076608, 0.646648204313714, 0.42380138146636387)  # 原虚拟质量/转动惯量
+# HF_D = (6806.0933877006855, 1767.8537796504727, 559.8551354100877, 67.86234114530824, 162.52041985031963, 106.51290452767473)  # 原六轴阻尼
+HF_NONLINEAR_STIFFNESS_ENABLED = False  # True：原非线性恢复力；False：纯线性恢复力=HF_LINEAR_K*x
+# HF_LINEAR_K = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)  # 线性模式六轴刚度，前三轴N/m、后三轴Nm/rad；初值等于原k0，可独立修改
+HF_M = (27.080585144940695, 7.034066692376577, 2.2275928053974465, 0.270015676076608, 0.646648204313714, 0.42380138146636387)
+HF_D = (893.2997571357148, 232.0308085791245, 73.48098652257399, 8.906932275321704, 21.330805105354447, 13.979818719257313)
+HF_LINEAR_K = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)
+HF_K0 = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)  # 非线性模式的基础线性刚度
+HF_KE = (240547.1960975236, 62481.11002617233, 19786.91378038707, 2398.4531144719276, 5743.9457669260455, 3764.476781737357)  # 非线性模式的额外恢复系数；当前数值为9*k0，不自动联动
+# 导纳方程：HF_M*xdd + HF_D*xd + HF_LINEAR_K*x = -J_xi.T @ residual。
+# 非线性参数仅为历史导入兼容保留，正式B0禁止开启非线性恢复势。
+# 线性模式：有效k0=HF_LINEAR_K、ke=0；切换不重算M/D，也不改变位移/速度上限。
 
-# C1. R1开关（当前保留用户的False；冻结研究基线为True）
+# B2. 旧REF1参数名称仅为历史工具兼容保留；A4执行增益在共用控制模块冻结。
+REF1_ENABLED = False
+REF1_NATURAL_HZ = 2.5
+REF1_POSITION_GAIN_MULTIPLIER = 1.8
+REF1_VELOCITY_GAIN_MULTIPLIER = 1.8
+CONTROL_VARIANT = "A4_LINEAR_POWER_DUAL_G1_LOCAL_EEF_PD_1KHZ_G2G5"
+REFERENCE_CONSTRAINT_POLICY = "MONITOR_ONLY"
+LOCAL_EEF_KP = (444.1321980490211,) * 6
+LOCAL_EEF_KD = (56.548667764616276,) * 6
+
+# C1. 旧R1配置仅为历史导入兼容保留；B0不创建资格/恢复节点
 R1_ENABLED = False  # False：旁路资格/同步接管/恢复，HF从接管首步直接gamma=1；不关闭HF
-R1_C2_CHECKS_ENABLED = False  # False：跳过HF与恢复桥的连续区间p/v检查；端点限位及有限性检查仍保留
+R1_C2_CHECKS_ENABLED = False  # B0虚拟参考经验界仅监测；无端点硬裁剪
 # 两个开关独立：仅关闭R1_ENABLED时，C2仍按本开关检查。均只在运行开始时配置，不支持中途切换。
-# --audit-mode仅支持原冻结R1配置；修改开关/检查参数时请使用默认快速模式。
+# --audit-mode使用同一B0控制律，采用分块记录。
 
 # C2. R1资格、渐进接管及恢复参数
 R1_QUALIFY_SAMPLES = 10  # 原连续合法样本资格要求
@@ -77,7 +99,7 @@ R1_CONTACT_MAX_WRENCH = (50.0, 50.0, 50.0, 5.0, 5.0, 5.0)  # 原资格wrench范�
 R1_QUALIFIED_PHASES = ("weld_hold", "lift", "final_hold", "circle", "compliance_release", "disturbance", "recovery")  # 允许接触资格有效的任务阶段
 
 # C3. R1时间相位与C2检查的数值容差（非控制增益；默认等于原实现）
-R1_OBSERVER_PHASE_TOLERANCE_S = 1e-9  # 正式Observer原始F/T为t-1ms、名义补偿为t；首步为fresh例外
+R1_OBSERVER_PHASE_TOLERANCE_S = 1e-9  # 正式Observer测量及其名义补偿均为t-1ms；首步为fresh例外
 R1_C2_RELATIVE_TOLERANCE = 64 * np.finfo(float).eps  # p/v全区间上限=HF位移/速度上限*(1+本容差)
 R1_RECOVERY_CLOCK_TOLERANCE_S = 1e-15  # 恢复时长与整数个1ms控制步的一致性容差，s
 # 包版本2、双方sender/tick、上一tick资格样本及同一epoch是固定协议，沿用100Hz，不设放宽开关。
@@ -89,6 +111,7 @@ TASK_TRANSLATION_TOLERANCE_M = 0.003  # 原任务评价容差，m；仅评价/�
 TASK_ROTATION_TOLERANCE_RAD = float(np.deg2rad(2.0))  # 原任务评价容差，rad
 
 # D. Primary Common PD、物体惯量NTSMC与原RBF执行
+# G1已在正式Primary中生效：self加速度用“抓取点世界位置-COM”传递；名义O→EEF参考独立生成。
 PRIMARY_KP = (8.0, 2000.0, 2000.0, 4.0, 4.0, 4.0)  # 原Common位置/姿态增益
 PRIMARY_KD = (5.0, 29.0, 29.0, 2.0, 2.0, 2.0)  # 原Common线速度/角速度增益
 NTSMC_ALPHA = 0.6  # 原terminal幂指数
@@ -101,20 +124,29 @@ NTSMC_KS = (0.005, 0.15, 0.15, 0.0025, 0.0025, 0.0025)
 NTSMC_PHI = (0.02, 0.05, 0.05, 0.06, 0.06, 0.06)
 SELF_REACH_CUTOFF_HZ = 3.0  # 原Primary self-inertia reaching路径低通，不是导纳输入滤波
 SELF_JACOBIAN_DAMPING = 0.03  # 原Primary加速度求解阻尼
+PRIMARY_VIRTUAL_REFERENCE_KAPPA = 2.0  # s^-1；固定虚拟速度参考回注，不改变最终加速度命令
 NOMINAL_PAYLOAD_INERTIA_KG_M2 = (0.02, 0.02, 0.02)  # 原Primary名义物体惯量
 RBF_CONFIG_PATH = ROOT / "configs/rbf_v3_frozen_config.json"  # 原逐关节增益/中心/宽度/归一化配置；权重从零在线初始化
 CALIBRATION_PATH = ROOT / "configs/rbf_v3_grasp_calibration.json"  # 原质量、COM、抓取几何静态标定
 
-# E. 原36秒任务、双基座扰动及固定物理burst（不是传感器噪声）
+# E. 36秒任务与双基座扰动（每次仅选择一种；不是传感器噪声）
 TRAJECTORY_TYPE = "circle"  # 世界YZ平面圆轨迹
 CIRCLE_RADIUS_M = 0.025  # 圆半径，m
 CIRCLE_PERIOD_S = 2.0  # 圆周期，s
 LIFT_HEIGHT_M = 0.10  # 抬升高度，m
-DISTURBANCE_FREQUENCY_HZ = 1.0  # 原mount正弦扰动频率，Hz
+DISTURBANCE_MODE = "white_noise"  # white_noise：独立六维低通白噪声；sine：原正弦；burst：仅原短脉冲；none：无扰动
+DISTURBANCE_FREQUENCY_HZ = 1.0  # 仅sine模式：mount正弦扰动频率，Hz
 DISTURBANCE_START_S = 26.0  # 扰动开始，s
 DISTURBANCE_END_S = 32.0  # 扰动结束，s
-DISTURBANCE_AMPLITUDE = (0.012, 0.008, 0.010, 0.04, 0.04, 0.05)  # 六轴参考幅值，m/rad
-BURST_ENABLED = True  # 保留F0/H1原29秒附近物理burst；在本次运行中重新生成
+DISTURBANCE_AMPLITUDE = (0.012, 0.008, 0.010, 0.04, 0.04, 0.05)  # 仅sine模式：六轴参考幅值，m/rad
+WHITE_NOISE_SEED = 20261025  # 两台底座派生独立随机数流；六轴各自采样，固定种子便于比较参数
+WHITE_NOISE_CUTOFF_HZ = 10.0  # 扰动超参数：因果二阶Butterworth低通截止频率，Hz
+WHITE_NOISE_TRANSLATION_STD_MM = 10.0  # 扰动超参数：X/Y/Z三轴低通后稳态目标标准差，mm
+WHITE_NOISE_STD_M_RAD = (WHITE_NOISE_TRANSLATION_STD_MM * 1e-3,) * 3 + (0.004, 0.004, 0.005)  # [x,y,z,Rx,Ry,Rz]，m/rad；转动轴单独用rad设置
+WHITE_NOISE_RAMP_S = 0.5  # 阶段首尾五次平滑淡入/淡出，s
+WHITE_NOISE_CLIP_SIGMA = 3.0  # 低通输出峰值限制为±3σ，再乘首尾包络
+# σ指限幅和首尾包络之前的平稳滤波输出；原始白噪声幅值按滤波器增益补偿，不按本次样本RMS归一化。
+# BURST_*仅在DISTURBANCE_MODE="burst"时生效，不与正弦或六维白噪声叠加。
 BURST_START_S = 29.0  # 两侧mount的x参考增量开始时刻，s
 BURST_SEED = 20261012  # 原固定种子，不读取归档扰动数组
 BURST_CUTOFF_HZ = 20.0  # 原参考随机序列的一阶滤波频率，Hz
@@ -134,6 +166,7 @@ PREGRASP_ARM_QPOS_DEG = (0.0, -40.0, -120.0, 0.0, 70.0, 0.0)
 PREGRASP_BASE_QPOS = ((-1.0, 0.0, 0.0), (1.0, 0.0, np.pi))
 MOUNT_STIFFNESS = (50000.0, 50000.0, 70000.0, 5000.0, 5000.0, 4000.0)  # 原MJCF被动刚度，禁止改模型
 XML_PATH = ROOT / "developsuit/assets/robots/mobile_robot.xml"
+# 底盘外观XYZ缩放：developsuit/assets/robots/omni_chassis_assets.xml中的mesh scale；两台机器人共用。
 
 # G. 正式评价（仅仿真后统计，不参与在线控制）
 INTERNAL_MOMENT_WEIGHT = 4.523821833545546  # 原完整12D Physical Internal的Moment权重
@@ -159,15 +192,17 @@ FIG_DIRECTORY = ROOT / "fig/local_fullband_admittance_full_demo"
 
 from developsuit.runtime.local_fullband_runtime import ExperimentRuntime, frozen  # noqa: E402
 from developsuit.controllers.local_admittance_primitives import HFParameters, RHO  # noqa: E402
-from developsuit.controllers.local_admittance_r1_reference import LifecycleRecovery  # noqa: E402
-from developsuit.controllers.local_fullband_admittance_reference import FilteredInputHF1  # noqa: E402
 from developsuit.utils.local_fullband_task import FrozenPotential, noise_burst  # noqa: E402
 from developsuit.controllers.local_fullband_admittance_fast import (  # noqa: E402
     FastFullBandAdmittanceController, FastPlotRecorder, finish_plot_variables,
 )
 from developsuit.utils.plot_array_recorder import PlotArrayRecorder  # noqa: E402
-from developsuit.controllers.local_admittance_r1_settings import R1Settings, DEFAULT_R1_SETTINGS  # noqa: E402
+from developsuit.controllers.local_admittance_r1_settings import R1Settings  # noqa: E402
+from developsuit.controllers.relative_admittance_reference import RelativeReferenceSettings  # noqa: E402
 from developsuit.utils.fullband_phase_metrics import calculate_phase_metrics, write_phase_metrics_markdown  # noqa: E402
+from developsuit.p4_s3b.observer import GraspRotationMeasurementAdapter  # noqa: E402
+from developsuit.runtime import local_fullband_checkpoint as stage_checkpoint  # noqa: E402
+from developsuit.utils.base_disturbance import filtered_white_noise  # noqa: E402
 
 
 
@@ -202,19 +237,68 @@ def _sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _phase_window(name):
+    phase = PHASE_NAMES.index(name)
+    return tuple(round(sum(PHASE_DURATIONS_S[:i]) / CONTROL_DT) for i in (phase, phase + 1))
+
+
+def _resolve_stage_state(directory, state_set, phase):
+    directory = Path(directory).resolve()
+    if state_set == "latest":
+        latest = directory / "LATEST.json"
+        if not latest.is_file():
+            raise ValueError(f"尚无阶段初态，请先设置START_MODE='record'完整运行一次：{directory}")
+        state_set = json.loads(latest.read_text())["state_set"]
+    if Path(state_set).name != state_set or state_set in (".", ".."):
+        raise ValueError("STAGE_STATE_SET必须为latest或单个record运行名称")
+    bundle = directory / state_set
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    if not manifest["completed"] or manifest["mujoco_version"] != mujoco.__version__:
+        raise ValueError("阶段初态记录尚未完成或MuJoCo版本不一致，请重新record")
+    entry = manifest["states"][phase]
+    path = bundle / entry["file"]
+    if path.parent != bundle or Path(entry["file"]).name != entry["file"]:
+        raise ValueError("阶段快照路径无效")
+    state = stage_checkpoint.load(path, expected_sha256=entry["sha256"])
+    if state["phase"] != phase or state["global_index"] != _phase_window(phase)[0]:
+        raise ValueError("当前阶段起点与保存状态不一致，请恢复原时间轴或重新record")
+    return state, dict(path=str(path), sha256=entry["sha256"], state_set=state_set,
+                       saved_parameters=state["parameters"], provenance=state["provenance"])
+
+
+def _restored_viewer(env, environment):
+    # launch_passive内部会mj_forward；保留原始completed-sample缓存，避免改Observer相位。
+    completed_sample = mujoco.MjData(env.model)
+    mujoco.mj_copyData(completed_sample, env.model, env.data)
+    before = set(threading.enumerate())
+    try:
+        env.viewer = mujoco.viewer.launch_passive(env.model, env.data)
+    finally:
+        environment["viewer_threads"].extend(t for t in threading.enumerate() if t not in before)
+    for name, value in frozen._viewer_camera().items():
+        setattr(env.viewer.cam, name, value)
+    env.viewer.sync()
+    with env.viewer.lock():
+        mujoco.mj_copyData(env.data, env.model, completed_sample)
+
+
 def _hf_parameters():
     """参数显式独立赋值；不因容差变化隐式重算M/D/K或速度帽。"""
     params = HFParameters(np.asarray(HF_WRENCH_SCALE),
                           displacement=np.asarray(HF_DISPLACEMENT_M_RAD),
                           input_sign=HF_INPUT_SIGN, dt=CONTROL_DT)
-    for name, value in (("M", HF_M), ("D", HF_D), ("k0", HF_K0), ("ke", HF_KE),
+    stiffness = HF_K0 if HF_NONLINEAR_STIFFNESS_ENABLED else HF_LINEAR_K
+    nonlinear = HF_KE if HF_NONLINEAR_STIFFNESS_ENABLED else np.zeros(6)
+    for name, value in (("M", HF_M), ("D", HF_D), ("k0", stiffness), ("ke", nonlinear),
                         ("velocity", HF_VELOCITY_M_S_RAD_S)):
         setattr(params, name, np.asarray(value, dtype=float).copy())
     if any(np.asarray(getattr(params, name)).shape != (6,) or
            not np.all(np.isfinite(getattr(params, name))) or
            np.any(getattr(params, name) <= 0)
-           for name in ("M", "D", "k0", "ke", "velocity", "displacement", "wrench_scale")):
+           for name in ("M", "D", "k0", "velocity", "displacement", "wrench_scale")):
         raise ValueError("六轴导纳参数必须为有限正数")
+    if params.ke.shape != (6,) or not np.isfinite(params.ke).all() or np.any(params.ke < 0):
+        raise ValueError("六轴非线性恢复系数必须为有限非负数")
     return params
 
 
@@ -234,21 +318,47 @@ def _r1_settings():
 
 
 def _validate_r1_mode(use_fast):
-    settings = _r1_settings()
-    if not use_fast and settings != DEFAULT_R1_SETTINGS:
-        raise ValueError("本地参考审计模式仅支持冻结R1配置；R1开关和自定义检查参数请使用--fast-mode")
-    return settings
+    return _r1_settings()
+
+
+def _ref1_settings():
+    return RelativeReferenceSettings(natural_hz=REF1_NATURAL_HZ,
+        position_gain_multiplier=REF1_POSITION_GAIN_MULTIPLIER,
+        velocity_gain_multiplier=REF1_VELOCITY_GAIN_MULTIPLIER,
+        dt=CONTROL_DT, communication_ticks=COMM_PERIOD_TICKS)
+
+
+def _validate_disturbance():
+    if DISTURBANCE_MODE not in ("white_noise", "sine", "burst", "none"):
+        raise ValueError("DISTURBANCE_MODE必须为white_noise/sine/burst/none")
+    lo, hi = _phase_window("disturbance")
+    if not (np.isfinite([DISTURBANCE_START_S, DISTURBANCE_END_S]).all() and
+            lo * CONTROL_DT <= DISTURBANCE_START_S < DISTURBANCE_END_S <= hi * CONTROL_DT):
+        raise ValueError("扰动时间窗口必须位于disturbance阶段内")
+    if DISTURBANCE_MODE == "sine":
+        amplitude = np.asarray(DISTURBANCE_AMPLITUDE)
+        if (amplitude.shape != (6,) or not np.isfinite(amplitude).all() or np.any(amplitude < 0) or
+                not np.isfinite(DISTURBANCE_FREQUENCY_HZ) or DISTURBANCE_FREQUENCY_HZ <= 0):
+            raise ValueError("正弦扰动幅值/频率无效")
 
 
 def _configure():
     """仅在本进程同步顶部参数；不改任何生产源文件或历史实验。"""
+    if PRIMARY_VIRTUAL_REFERENCE_KAPPA != 2.0 or R1_ENABLED or R1_C2_CHECKS_ENABLED:
+        raise ValueError("正式入口固定 kappa=2 s^-1、R1=OFF、C2=OFF")
     if (SIM_DURATION_S != 36.0 or CONTROL_DT != .001 or ACTIVE_START_TICK != 8500 or
             LF_ENABLED or not LOCAL_ADMITTANCE_ENABLED or LOCAL_HIGHPASS_ENABLED or
             ADMITTANCE_INPUT_MODE != "FULL"):
         raise ValueError("本demo固定为36秒、1ms、无协同LF的全频带导纳研究基线")
+    if REF1_ENABLED or HF_NONLINEAR_STIFFNESS_ENABLED or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER != 1.:
+        raise ValueError("B0固定线性功率对偶导纳、g_F=1、无REF1")
     if HF_RHO != RHO:
         raise ValueError("非线性恢复阈值rho必须与冻结实现一致")
     _r1_settings()
+    _ref1_settings()
+    _validate_disturbance()
+    if not np.isfinite(ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER) or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER <= 0:
+        raise ValueError("导纳力反馈倍率必须为有限正数")
     if not np.isclose(sum(PHASE_DURATIONS_S), SIM_DURATION_S) or not np.isclose(sum(PHASE_DURATIONS_S[:3]), PREGRASP_DURATION_S):
         raise ValueError("任务阶段时长不匹配")
     if CONTROL_DT * LOCAL_CONTROL_RATE_HZ != 1 or COMM_PERIOD_TICKS * CONTROL_DT * COMM_RATE_HZ != 1:
@@ -282,6 +392,7 @@ def _configure():
     calibration = frozen._load_calibration(CALIBRATION_PATH)
     rbf = json.loads(RBF_CONFIG_PATH.read_text())
     frozen._validate_rbf_v3_configuration(rbf)
+    rbf["virtual_reference_kappa"] = PRIMARY_VIRTUAL_REFERENCE_KAPPA
     well = FrozenPotential(*(np.asarray(x) for x in
         (COMMON_SOFT_WELL, COMMON_HARD_WELL, INTERNAL_SOFT_WELL, INTERNAL_HARD_WELL)))
     return _hf_parameters(), calibration, rbf, well
@@ -289,28 +400,52 @@ def _configure():
 
 def _build_schedule(anchor_pose):
     """由本次预抓取的anchor重新计算名义轨迹及物理扰动，绝不读历史时序。"""
+    _validate_disturbance()
     schedule = frozen._build_task_schedule(anchor_pose, TRAJECTORY_TYPE)
-    burst = None
-    if BURST_ENABLED:
+    # 清空冻结生成器的正弦，随后只填一种模式，避免旧正弦/burst与新白噪声混合。
+    reference = schedule["mount_reference"]
+    reference.fill(0.)
+    lo, hi = (round(t / CONTROL_DT) for t in (DISTURBANCE_START_S, DISTURBANCE_END_S))
+    details = {}
+    if DISTURBANCE_MODE == "white_noise":
+        details = filtered_white_noise(seed=WHITE_NOISE_SEED, dt=CONTROL_DT, count=hi-lo,
+            std_m_rad=WHITE_NOISE_STD_M_RAD, cutoff_hz=WHITE_NOISE_CUTOFF_HZ,
+            ramp_s=WHITE_NOISE_RAMP_S, clip_sigma=WHITE_NOISE_CLIP_SIGMA)
+        reference[lo:hi] = details["injected"]
+    elif DISTURBANCE_MODE == "sine":
+        elapsed = np.arange(hi-lo) * CONTROL_DT
+        reference[lo:hi] = (np.sin(2*np.pi*DISTURBANCE_FREQUENCY_HZ*elapsed)[:, None, None]
+                            * np.asarray(DISTURBANCE_AMPLITUDE)[None, None, :])
+    elif DISTURBANCE_MODE == "burst":
         burst = noise_burst(seed=BURST_SEED, fc=BURST_CUTOFF_HZ, fs=LOCAL_CONTROL_RATE_HZ,
                             sigma=BURST_SIGMA_M, count=BURST_TOTAL_SAMPLES,
                             burst_steps=BURST_ACTIVE_SAMPLES, ramp_steps=BURST_RAMP_SAMPLES)
         start = round(BURST_START_S / CONTROL_DT)
-        schedule["mount_reference"][start:start + BURST_TOTAL_SAMPLES, :, 0] += burst["injected"][:, None]
-    return schedule, burst
+        if start < lo or start + BURST_TOTAL_SAMPLES > hi:
+            raise ValueError("burst必须完整位于disturbance窗口内")
+        reference[start:start + BURST_TOTAL_SAMPLES, :, 0] = burst["injected"][:, None]
+        details["burst_record"] = burst
+    details.update(mode=DISTURBANCE_MODE, start_index=lo, end_index_exclusive=hi,
+                   injected=reference[lo:hi].copy())
+    return schedule, details
 
 
-def _attach_fullband(runtime, params, well, *, fast_mode=None):
-    """从零创建本地HF与R1，保留已初始化的Primary/Observer；没有快照移植。"""
-    use_fast = FAST_MODE if fast_mode is None else fast_mode
-    settings = _validate_r1_mode(use_fast)
-    runtime = FastFullBandAdmittanceController.attach(runtime, params, r1_settings=settings)
-    if not use_fast:
-        # 相同Primary/Observer/通信/记录路径；仅HF/R1核心保留详细候选与恢复审计。
-        # 每臂参数已独立复制，无需引入历史LF运行框架或做深拷贝。
-        runtime.hf_nodes = [LifecycleRecovery(FilteredInputHF1(node.parameters, filter_mode="FULL"), arm)
-                            for arm, node in enumerate(runtime.hf_nodes)]
-    return runtime
+def _disturbance_summary(details):
+    injected = details["injected"]
+    return dict(mode=details["mode"], start_s=details["start_index"] * CONTROL_DT,
+        end_s=details["end_index_exclusive"] * CONTROL_DT,
+        axis_order=["x", "y", "z", "Rx", "Ry", "Rz"], translation_units="m", rotation_units="rad",
+        applied_std_m_rad=np.std(injected, axis=0), applied_peak_m_rad=np.max(abs(injected), axis=0),
+        **{key: details[key] for key in ("stationary_target_std_m_rad", "applied_plateau_std_m_rad",
+           "cutoff_Hz", "filter_order", "seed", "ramp_s", "clip_sigma", "clipped_fraction") if key in details})
+
+
+def _attach_fullband(runtime, params, well, *, fast_mode=None,
+                     relative_reference_settings=None, force_feedback_gain_multiplier=1.):
+    """主demo与B0使用同一A4控制器和执行接口。"""
+    if relative_reference_settings is not None or force_feedback_gain_multiplier != 1.:
+        raise ValueError("B0固定无REF1、g_F=1")
+    return FastFullBandAdmittanceController.attach_a4(runtime, params, group="B0")
 
 
 class ChunkWriter:
@@ -352,11 +487,11 @@ class ChunkWriter:
 
 @contextmanager
 def _live_only_guard(output):
-    """在整个真实运行中拒绝快照恢复及外部NPZ读取；只允许合并本次数据块。"""
+    """禁止运行中mj_setState及历史时序读取；入口快照只经专用加载器恢复一次。"""
     original_load, original_state = np.load, mujoco.mj_setState
     own_chunks = (output / "chunks").resolve()
     def no_restore(*args, **kwargs):
-        raise RuntimeError("本demo禁止加载或恢复历史仿真快照")
+        raise RuntimeError("运行中禁止mj_setState；阶段初态仅在入口通过专用加载器恢复")
     def own_data_only(path, *args, **kwargs):
         if not isinstance(path, (str, Path)) or not Path(path).resolve().is_relative_to(own_chunks):
             raise RuntimeError(f"本demo禁止读取历史时序：{path}")
@@ -413,15 +548,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--viewer", action="store_true", help="显示MuJoCo窗口")
-    display.add_argument("--headless", action="store_true", help="无窗口完整36秒仿真")
+    display.add_argument("--headless", action="store_true", help="无窗口真实闭环仿真")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--fast-mode", dest="fast_mode", action="store_true", help="快速模式：相同控制，精简审计与记录（默认）")
-    modes.add_argument("--audit-mode", dest="fast_mode", action="store_false", help="本地导纳/R1详细审计模式：用于研究对照")
+    modes.add_argument("--audit-mode", dest="fast_mode", action="store_false", help="相同B0控制律，使用分块记录")
     parser.set_defaults(fast_mode=FAST_MODE)
     parser.add_argument("--out", type=Path, default=OUTPUT_DIRECTORY, help="当次数据目录的父目录")
     parser.add_argument("--fig-dir", type=Path, default=FIG_DIRECTORY, help="当次图片目录的父目录")
     parser.add_argument("--run-name", default=None, help="可选运行名称；默认时间标记，拒绝覆盖已存在的运行")
+    parser.add_argument("--start-mode", choices=("full", "circle", "disturbance", "record"), default=START_MODE,
+                        help="覆盖顶部START_MODE：完整运行、单阶段或完整运行并记录初态")
+    parser.add_argument("--state-dir", type=Path, default=STAGE_STATE_DIRECTORY, help="阶段初态集合的父目录")
+    parser.add_argument("--state-set", default=STAGE_STATE_SET, help="latest或指定record运行名称")
     args = parser.parse_args()
+    if args.start_mode not in ("full", "circle", "disturbance", "record"):
+        parser.error("START_MODE必须为full/circle/disturbance/record")
+    if args.start_mode != "full" and not args.fast_mode:
+        parser.error("阶段初态记录/加载需要--fast-mode")
+    if not args.fast_mode and (REF1_ENABLED or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER != 1.):
+        parser.error("当前REF1/联合增益配置需要--fast-mode；原审计对照需关闭REF1并将g_F设为1")
     _validate_r1_mode(args.fast_mode)  # 在真实预抓取之前拒绝审计模式中不支持的配置。
     run_name = args.run_name or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     if Path(run_name).name != run_name or run_name in (".", ".."):
@@ -432,20 +577,48 @@ def main():
     if output == fig_dir or output.is_relative_to(fig_dir) or fig_dir.is_relative_to(output):
         parser.error("数据与图片目录必须彼此独立")
     viewer = True if args.viewer else False if args.headless else ENABLE_LIVE_VIEWER
+    stage_only = args.start_mode in ("circle", "disturbance")
+    run_begin, run_end = _phase_window(args.start_mode) if stage_only else (0, round(SIM_DURATION_S / CONTROL_DT))
+    control_begin = max(ACTIVE_START_TICK, run_begin)
+    description = (f"{args.start_mode}阶段 {run_begin * CONTROL_DT:g}–{run_end * CONTROL_DT:g}秒"
+                   if stage_only else "完整36秒")
+    loaded_state, checkpoint_source = None, None
+    if stage_only:
+        try:
+            loaded_state, checkpoint_source = _resolve_stage_state(args.state_dir, args.state_set, args.start_mode)
+        except (ValueError, FileNotFoundError, KeyError) as exc:
+            parser.error(str(exc))
     output.mkdir(parents=True)
     fig_dir.mkdir(parents=True)
     params, calibration, rbf, well = _configure()
-    _write_json(output / "run_parameters.json", {key: value for key, value in globals().copy().items()
+    run_parameters = {key: value for key, value in globals().copy().items()
         if key.isupper() and key != "FAST_MODE" and isinstance(value, (str, int, float, bool, tuple, Path))}
-        | {"FAST_MODE": args.fast_mode})
+    run_parameters.update(FAST_MODE=args.fast_mode, START_MODE=args.start_mode,
+                          STAGE_STATE_DIRECTORY=args.state_dir.resolve(), STAGE_STATE_SET=args.state_set)
+    _write_json(output / "run_parameters.json", run_parameters)
+    if checkpoint_source is not None:
+        current = _json_safe(run_parameters)
+        ignored = {"START_MODE", "STAGE_STATE_DIRECTORY", "STAGE_STATE_SET", "ENABLE_LIVE_VIEWER", "OUTPUT_DIRECTORY", "FIG_DIRECTORY"}
+        saved_parameters = checkpoint_source["saved_parameters"]
+        checkpoint_source["parameter_changes"] = {key: dict(saved=saved_parameters.get(key), current=current.get(key))
+            for key in sorted(saved_parameters.keys() | current.keys())
+            if key not in ignored and saved_parameters.get(key) != current.get(key)}
+        _write_json(output / "checkpoint_source.json", checkpoint_source)
     source_paths = [Path(__file__), XML_PATH, RBF_CONFIG_PATH, CALIBRATION_PATH,
+                    ROOT / "developsuit/assets/robots/omni_chassis_assets.xml",
+                    ROOT / "developsuit/assets/robots/meshes/omni_chassis/omni_chassis.obj",
+                    ROOT / "developsuit/assets/robots/meshes/omni_chassis/omni_chassis_palette.png",
                     ROOT / "developsuit/controllers/local_admittance_primitives.py",
+                    ROOT / "developsuit/controllers/a4_local_admittance.py",
                     ROOT / "developsuit/controllers/local_admittance_r1_reference.py",
                     ROOT / "developsuit/controllers/local_fullband_admittance_reference.py",
                     ROOT / "developsuit/runtime/local_fullband_runtime.py",
                     ROOT / "developsuit/runtime/local_fullband_plant.py",
+                    ROOT / "developsuit/runtime/local_fullband_checkpoint.py",
                     ROOT / "developsuit/utils/local_fullband_task.py",
+                    ROOT / "developsuit/utils/base_disturbance.py",
                     ROOT / "developsuit/controllers/local_fullband_admittance_fast.py",
+                    ROOT / "developsuit/controllers/relative_admittance_reference.py",
                     ROOT / "developsuit/controllers/local_admittance_r1_settings.py",
                     ROOT / "developsuit/controllers/c2_interval_bounds.py",
                     ROOT / "developsuit/controllers/tick_dynamics_cache.py",
@@ -453,17 +626,24 @@ def main():
                     ROOT / "developsuit/utils/plot_array_recorder.py",
                     ROOT / "developsuit/utils/fullband_phase_metrics.py",
                     ROOT / "developsuit/controllers/rbf_v3.py",
-                    ROOT / "developsuit/utils/eef_contact_wrench_observer.py"]
+                    ROOT / "developsuit/utils/eef_contact_wrench_observer.py",
+                    ROOT / "developsuit/p4_s3b/observer.py"]
     sources = {str(path.relative_to(ROOT)): _sha(path) for path in source_paths}
     _write_json(output / "source_hashes.json", sources)
     postprocess = lambda z: finish_plot_variables(z, well)
     if args.fast_mode and FAST_PREALLOCATE_LOG:
-        writer = PlotArrayRecorder(output, round((SIM_DURATION_S-PREGRASP_DURATION_S)/CONTROL_DT),
+        writer = PlotArrayRecorder(output, run_end-control_begin,
             postprocess=postprocess, save_timeseries=SAVE_TIMESERIES)
     else:
         writer = ChunkWriter(output, postprocess)
     pre_rows, arrays, schedule = [], {}, None
-    environment = {"env": None, "steps": 0, "viewer_threads": []}
+    disturbance_summary = {}
+    environment = {"env": None, "steps": 0, "global_index": run_begin, "viewer_threads": []}
+    record_directory = args.state_dir.resolve() / run_name if args.start_mode == "record" else None
+    record_manifest = dict(completed=False, run_name=run_name, mujoco_version=mujoco.__version__,
+                           parameters=_json_safe(run_parameters), states={})
+    if record_directory is not None:
+        record_directory.mkdir(parents=True, exist_ok=False)
     runtime = None
     completed, error, plot_error, control_ms = False, None, None, []
     phase_evaluation, phase_evaluation_text, evaluation_error = {}, "", None
@@ -488,13 +668,14 @@ def main():
             raise RuntimeError("禁止第二plant或预测/回放积分")
         if call_kwargs.get("nstep", 1) != 1 or call_args and call_args[0] != 1:
             raise RuntimeError("每次只能推进一个1ms物理步")
-        if environment["steps"] >= round(SIM_DURATION_S / CONTROL_DT):
-            raise RuntimeError("36秒物理积分预算超出")
+        if environment["global_index"] >= run_end:
+            raise RuntimeError("当前运行区间的物理积分预算超出")
         original_mj_step(model, data, *call_args, **call_kwargs)
         environment["steps"] += 1
+        environment["global_index"] += 1
 
     def record_pre_step(env, target):
-        index = environment["steps"]
+        index = environment["global_index"]
         joint = env._id(mujoco.mjtObj.mjOBJ_JOINT, frozen.OBJECT_FREEJOINT)
         address = int(env.model.jnt_qposadr[joint])
         row = dict(time=float(env.data.time), global_index=index,
@@ -513,43 +694,91 @@ def main():
             frozen._StandalonePregraspEnv.__init__ = initialize
             frozen._StandalonePregraspEnv.step = record_pre_step
             mujoco.mj_step = advance
-            _, initial, pre_audit, env = frozen._run_precontroller_from_zero(
-                XML_PATH, enable_viewer=viewer, mismatch=frozen.plant_mismatch_spec(
-                    enabled=False, branch="R3", seed=frozen.PLANT_MISMATCH_SEED))
-            _write_json(output / "pregrasp_audit.json", pre_audit)
-            pre_wall_s = time.perf_counter() - started
-            if environment["steps"] != ACTIVE_START_TICK:
-                raise RuntimeError("预抓取不是从零实际积分8500步")
-            schedule, burst = _build_schedule(initial["anchor_pose"])
+            if stage_only:
+                env = frozen._StandalonePregraspEnv(XML_PATH, enable_viewer=False, mismatch=None)
+                anchor_pose = loaded_state["anchor_pose"]
+                previous_tau = loaded_state["common_history"]["previous"]
+                _write_json(output / "pregrasp_audit.json", dict(skipped=True,
+                    reason="恢复已记录的阶段初态，本次不执行预抓取", source=checkpoint_source["path"]))
+            else:
+                _, initial, pre_audit, env = frozen._run_precontroller_from_zero(
+                    XML_PATH, enable_viewer=viewer, mismatch=frozen.plant_mismatch_spec(
+                        enabled=False, branch="R3", seed=frozen.PLANT_MISMATCH_SEED),
+                    measurement_adapter_type=GraspRotationMeasurementAdapter)
+                _write_json(output / "pregrasp_audit.json", pre_audit)
+                pre_wall_s = time.perf_counter() - started
+                if environment["steps"] != ACTIVE_START_TICK:
+                    raise RuntimeError("预抓取不是从零实际积分8500步")
+                anchor_pose, previous_tau = initial["anchor_pose"], initial["previous_tau"]
+            schedule, disturbance = _build_schedule(anchor_pose)
             np.savez_compressed(output / "generated_task_schedule.npz", **schedule)
-            if burst is not None:
+            np.savez_compressed(output / "generated_base_disturbance.npz", **{
+                key: value for key, value in disturbance.items() if not isinstance(value, dict)})
+            disturbance_summary = _disturbance_summary(disturbance)
+            _write_json(output / "base_disturbance_summary.json", disturbance_summary)
+            if "burst_record" in disturbance:
                 np.savez_compressed(output / "generated_physical_burst.npz", **{
-                    key: value for key, value in burst.items() if not isinstance(value, dict)})
+                    key: value for key, value in disturbance["burst_record"].items() if not isinstance(value, dict)})
             runtime = ExperimentRuntime(frozen._setup(XML_PATH, existing_env=env), schedule,
-                calibration, rbf, initial["previous_tau"])
-            _attach_fullband(runtime, params, well, fast_mode=args.fast_mode)
+                calibration, rbf, previous_tau)
+            _attach_fullband(runtime, params, well, fast_mode=args.fast_mode,
+                relative_reference_settings=_ref1_settings() if REF1_ENABLED else None,
+                force_feedback_gain_multiplier=ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER)
+            if stage_only:
+                stage_checkpoint.restore(runtime, loaded_state, smoothing_ticks=COMM_SMOOTH_TICKS)
+                if viewer:
+                    _restored_viewer(env, environment)
+            print(f"启动模式：{args.start_mode}；本次执行{description}", flush=True)
+            print(f"disturbance扰动模式：{DISTURBANCE_MODE}（仅一种模式）", flush=True)
+            if DISTURBANCE_MODE == "white_noise":
+                print(f"六维低通白噪声：σ={WHITE_NOISE_STD_M_RAD} m/rad，截止{WHITE_NOISE_CUTOFF_HZ:g}Hz；两底座独立采样", flush=True)
             print(f"控制执行模式：{'快速模式' if args.fast_mode else '本地审计模式'}", flush=True)
-            print(f"R1生命周期：{'启用' if R1_ENABLED else '旁路（gamma=1）'}；"
-                  f"C2连续区间检查：{'启用' if R1_C2_CHECKS_ENABLED else '关闭'}", flush=True)
+            print(f"B0/G2-G5：Primary {COMM_RATE_HZ:g}Hz协调 + 每臂A4 {LOCAL_CONTROL_RATE_HZ:g}Hz；"
+                  f"g_F=1，K_P={LOCAL_EEF_KP[0]:.7g}，K_D={LOCAL_EEF_KD[0]:.7g}", flush=True)
+            print(f"线性功率对偶导纳；虚拟参考界={REFERENCE_CONSTRAINT_POLICY}；当前状态运动学快照", flush=True)
             closed_start = time.perf_counter()
-            for index in range(ACTIVE_START_TICK, round(SIM_DURATION_S / CONTROL_DT)):
-                if index != environment["steps"]:
+            recording_epochs = {_phase_window(name)[0]: name for name in ("circle", "disturbance")}
+            for index in range(control_begin, run_end):
+                if index != environment["global_index"]:
                     raise RuntimeError("全局tick与真实plant步数不一致")
+                if record_directory is not None and index in recording_epochs:
+                    phase = recording_epochs[index]
+                    state = stage_checkpoint.capture(runtime, phase=phase, anchor_pose=anchor_pose,
+                        parameters=_json_safe(run_parameters), provenance=dict(run_name=run_name,
+                            result_directory=str(output), source_hashes=sources))
+                    path = record_directory / f"{phase}.pkl.gz"
+                    digest = stage_checkpoint.save(path, state)
+                    record_manifest["states"][phase] = dict(file=path.name, sha256=digest,
+                        global_index=index, simulation_time_s=float(runtime.data.time))
+                    _write_json(record_directory / "manifest.json", record_manifest)
+                    print(f"已记录{phase}阶段开始状态：{path}", flush=True)
                 tick_start = time.perf_counter()
+                if index == 9500:
+                    aaa = 1
                 row = _sample(runtime, well)
                 control_ms.append(1000 * (time.perf_counter() - tick_start))
                 writer.append(row)
-                if runtime.offset + ACTIVE_START_TICK != environment["steps"]:
+                if runtime.offset + ACTIVE_START_TICK != environment["global_index"]:
                     raise RuntimeError("本地控制器与物理时钟不一致")
-                if environment["steps"] % 1000 == 0:
-                    print(f"实时闭环：{environment['steps'] * CONTROL_DT:.1f}/{SIM_DURATION_S:.1f}s", flush=True)
+                if environment["global_index"] % 1000 == 0:
+                    print(f"实时闭环：{environment['global_index'] * CONTROL_DT:.1f}/{run_end * CONTROL_DT:.1f}s", flush=True)
                 if env.viewer is not None:
                     env.viewer.sync()
             closed_loop_wall_s = time.perf_counter() - closed_start
             arrays = writer.combine()
-            completed = environment["steps"] == 36000 and len(arrays["time"]) == 27500 and len(pre_rows) == 8500
+            completed = (environment["steps"] == run_end-run_begin and len(arrays["time"]) == run_end-control_begin
+                         and len(pre_rows) == (0 if stage_only else ACTIVE_START_TICK))
             if not completed:
-                raise RuntimeError("完整36秒任务步数不匹配")
+                raise RuntimeError("当前运行区间的任务步数不匹配")
+            if record_directory is not None:
+                if set(record_manifest["states"]) != {"circle", "disturbance"}:
+                    raise RuntimeError("未记录完整的两个阶段开始状态")
+                record_manifest["completed"] = True
+                _write_json(record_directory / "manifest.json", record_manifest)
+                latest = args.state_dir.resolve() / "LATEST.json"
+                temporary = latest.with_suffix(".tmp")
+                _write_json(temporary, dict(state_set=run_name, manifest=str(record_directory / "manifest.json")))
+                temporary.replace(latest)
     except BaseException as exc:
         error = repr(exc)
         _write_json(output / "failure.json", dict(error=error, traceback=traceback.format_exc(),
@@ -563,41 +792,67 @@ def main():
         if not arrays and writer.count:
             arrays = writer.combine()
         if runtime is not None:
-            _write_json(output / "R1_events.json", [dict(arm=n.arm, events=n.events,
-                recovery_history=n.recovery_history, segments=n.segment_history) for n in runtime.hf_nodes])
+            _write_json(output / "R1_events.json", [dict(arm=arm, events=n.events,
+                recovery_history=[], segments=[]) for arm, n in enumerate(runtime.hf_nodes)])
             np.savez_compressed(output / "terminal_state.npz", qpos=runtime.data.qpos,
                 qvel=runtime.data.qvel, qacc_warmstart=runtime.data.qacc_warmstart,
                 ctrl=runtime.data.ctrl, time=runtime.data.time)
         if SAVE_PLOTS:
             try:
-                _plot_results(pre, arrays, schedule, fig_dir, run_name, completed)
+                _plot_results(pre, arrays, schedule, fig_dir, run_name, completed,
+                              run_description=description, run_interval=(run_begin, run_end))
             except Exception as exc:
                 plot_error = repr(exc)
                 _write_json(output / "plot_failure.json", dict(error=plot_error, traceback=traceback.format_exc()))
         try:
             # 只读取本次内存时序，物理积分结束后计算；快速/审计模式统一口径。
             phase_evaluation = calculate_phase_metrics(arrays, schedule, PHASE_NAMES, CONTROL_DT,
-                phases=EVALUATION_PHASES, takeover_phase=TAKEOVER_EVALUATION_PHASE)
+                phases=(args.start_mode,) if stage_only else EVALUATION_PHASES, takeover_phase=TAKEOVER_EVALUATION_PHASE)
+            phase_evaluation.update(run_mode=args.start_mode, run_description=description,
+                                    run_interval_s=[run_begin * CONTROL_DT, run_end * CONTROL_DT])
             _write_json(output / "phase_metrics.json", phase_evaluation)
             phase_evaluation_text = write_phase_metrics_markdown(phase_evaluation, fig_dir, run_name, completed)
         except Exception as exc:
             evaluation_error = repr(exc)
             _write_json(output / "phase_metrics_failure.json", dict(error=evaluation_error, traceback=traceback.format_exc()))
         unchanged = all(_sha(ROOT / path) == digest for path, digest in sources.items())
-        audit = dict(demo="PRIMARY_LOCAL_FULLBAND_ADMITTANCE_R1", run_name=run_name,
+        audit = dict(demo=CONTROL_VARIANT, run_name=run_name,
             execution_mode="FAST" if args.fast_mode else "AUDIT",
+            start_mode=args.start_mode, run_description=description,
+            planned_interval_s=[run_begin * CONTROL_DT, run_end * CONTROL_DT],
             completed=completed and error is None, error=error, plot_error=plot_error,
             evaluation_error=evaluation_error, phase_metrics=phase_evaluation,
-            simulation_source="from-zero live MuJoCo plant; generated task/burst; no checkpoint or trajectory replay",
+            simulation_source=("restored native stage initial state/history; current parameters and freshly generated task; live MuJoCo closed loop"
+                               if stage_only else "from-zero live MuJoCo plant; generated task/burst; no trajectory replay"),
             physical_steps=environment["steps"], pregrasp_samples=len(pre_rows), closed_loop_samples=writer.count,
             simulated_end_time_s=float(environment["env"].data.time) if environment["env"] else None,
-            loaded_simulation_checkpoints=0, loaded_trajectory_logs=0,
-            controller=dict(LF=False, input="own full6D Physical Contact Residual", input_sign=HF_INPUT_SIGN,
+            loaded_simulation_checkpoints=int(stage_only), loaded_trajectory_logs=0,
+            checkpoint_source=checkpoint_source, recorded_state_directory=record_directory,
+            base_disturbance=disturbance_summary,
+            physical_steps_include_history=False, global_end_index=environment["global_index"],
+            controller=dict(variant=CONTROL_VARIANT, ablation="B0", LF=False,
+                input="-J_xi.T @ own full6D Physical Contact Residual", input_sign=HF_INPUT_SIGN,
+                local_KP=LOCAL_EEF_KP, local_KD=LOCAL_EEF_KD,
+                reference_constraint_policy=REFERENCE_CONSTRAINT_POLICY,
+                state_clipping=False, secondary_relative=False, common_projection=False,
+                governor=False, accepted_age_gate=False, kinematic_snapshot_fix=True,
+                G1_mapping="world grasp point minus estimated payload COM",
+                force_feedback_gain_multiplier=ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER,
+                REF1_enabled=REF1_ENABLED, REF1_natural_Hz=REF1_NATURAL_HZ,
+                REF1_position_gain_multiplier=REF1_POSITION_GAIN_MULTIPLIER,
+                REF1_velocity_gain_multiplier=REF1_VELOCITY_GAIN_MULTIPLIER,
+                stiffness_mode="nonlinear" if HF_NONLINEAR_STIFFNESS_ENABLED else "linear",
+                nonlinear_stiffness_enabled=HF_NONLINEAR_STIFFNESS_ENABLED,
+                linear_stiffness=HF_LINEAR_K,
                 highpass=False, rho=HF_RHO, M=params.M, D=params.D, k0=params.k0, ke=params.ke,
                 displacement=params.displacement, velocity=params.velocity, R1_ramp_s=R1_RAMP_DURATION_S,
                 R1_enabled=R1_ENABLED, R1_C2_checks_enabled=R1_C2_CHECKS_ENABLED,
                 R1_recovery_s=R1_RECOVERY_DURATION_S, local_rate_Hz=LOCAL_CONTROL_RATE_HZ,
-                sensor_processing="original compensated Observer; no rawFT or weld truth feedback"),
+                communication_rate_Hz=COMM_RATE_HZ, reaching_filter_Hz=SELF_REACH_CUTOFF_HZ,
+                virtual_reference_kappa=PRIMARY_VIRTUAL_REFERENCE_KAPPA,
+                observer="P4-S3b LocalGraspCalibratedWrenchEstimator",
+                measurement_adapter="P4-S3b GraspRotationMeasurementAdapter",
+                sensor_processing="arm-local packet, acceleration proxy and grasp-relative rotation proxy; no rawFT or weld truth feedback"),
             metrics=_metrics(arrays), wall_time_s=time.perf_counter() - started,
             pregrasp_wall_s=pre_wall_s, closed_loop_wall_s=closed_loop_wall_s,
             control_tick_ms_mean=float(np.mean(control_ms)) if control_ms else None,
@@ -623,7 +878,7 @@ def main():
         raise RuntimeError(error or plot_error or evaluation_error or "任务未完成")
 
 
-def _plot_results(pre, z, schedule, directory, run_name, completed):
+def _plot_results(pre, z, schedule, directory, run_name, completed, *, run_description=None, run_interval=None):
     """仅消费当前main传入的内存数组；没有任何历史文件读取或回放入口。"""
     import matplotlib
     matplotlib.use("Agg")
@@ -637,7 +892,7 @@ def _plot_results(pre, z, schedule, directory, run_name, completed):
     plt.rcParams.update({"font.family": "sans-serif", "font.sans-serif": fonts + ["DejaVu Sans"],
                          "axes.unicode_minus": False, "font.size": 10})
     directory.mkdir(parents=True, exist_ok=True)
-    status = "完整36秒" if completed else "提前停止：仅本次已有数据"
+    status = (run_description or "完整36秒") if completed else "提前停止：仅本次已有数据"
     paths = []
     names = ("Fx", "Fy", "Fz", "Tx", "Ty", "Tz")
 
@@ -671,7 +926,8 @@ def _plot_results(pre, z, schedule, directory, run_name, completed):
         axis.plot(full_time, full_pose[:, j], label="实际载荷位置（本次仿真）")
         if z:
             axis.plot(z["time"], z["desired_pose"][:, j], "--", label="期望位置（抓持后）")
-        axis.axvline(PREGRASP_DURATION_S, color="gray", ls=":", label="grasp weld / 接管")
+        if pre:
+            axis.axvline(PREGRASP_DURATION_S, color="gray", ls=":", label="grasp weld / 接管")
         axis.set(ylabel=f"{('X', 'Y', 'Z')[j]} / m")
     axes[-1].set(xlabel="仿真时间 / s")
     save(fig, "01_payload_position.png")
@@ -750,14 +1006,14 @@ def _plot_results(pre, z, schedule, directory, run_name, completed):
     twelve_axes(z["hf_acceleration"], "09_compliance_acceleration.png", "本地柔顺虚拟加速度（无独立固定加速度帽）",
         [f"{name} / {'m/s²' if j < 3 else 'rad/s²'}" for j, name in enumerate(("ax", "ay", "az", "αx", "αy", "αz"))])
     twelve_axes(z["hf_residual"], "10_residual_and_fullband_drive.png", "本臂完整接触残差与实际驱动",
-                wrench_labels, other=z["hf_force"], other_label="实际驱动 -gamma_R1 × residual")
+                wrench_labels, other=z["hf_force"], other_label="实际驱动 -J_xi^T residual")
 
     fig, axes = plt.subplots(4, 1, figsize=(14, 12), sharex=True)
     for arm in range(2):
-        axes[0].step(t, z["lifecycle_state"][:, arm], where="post", label=f"机械臂{arm + 1} R1")
+        axes[0].step(t, z["lifecycle_state"][:, arm], where="post", label=f"机械臂{arm + 1} 本地A4")
         axes[1].plot(t, z["lifecycle_gamma"][:, arm], label=f"机械臂{arm + 1}接管系数")
-    axes[0].set(yticks=range(5), yticklabels=["未启用", "资格确认", "渐进接管", "ACTIVE", "恢复"], ylabel="R1状态")
-    axes[1].set(ylabel="gamma_R1")
+    axes[0].set(yticks=range(5), yticklabels=["未启用", "资格确认", "渐进接管", "ACTIVE", "恢复"], ylabel="A4状态（ACTIVE）")
+    axes[1].set(ylabel="A4输入倍率（1）")
     axes[2].plot(t, np.linalg.norm(z["e_internal"], axis=1), label="原必要预载坐标偏差范数（混合标度）")
     axes[2].set(ylabel="原预载偏差指标")
     axes[3].plot(t, np.linalg.norm(error[:, :3], axis=1) / TASK_TRANSLATION_TOLERANCE_M, label="位置范数/3mm")
@@ -781,7 +1037,7 @@ def _plot_results(pre, z, schedule, directory, run_name, completed):
     for j in range(3):
         for arm in range(2):
             axes[j, arm].plot(t, actual[:, arm, j], label="本次真实EEF位置")
-            axes[j, arm].plot(t, reference[:, arm, j], "--", label="最终合法EEF参考")
+            axes[j, arm].plot(t, reference[:, arm, j], "--", label="A4本地EEF参考")
             axes[j, arm].set(title=f"机械臂{arm + 1}", ylabel=f"{('X', 'Y', 'Z')[j]} / m")
     for axis in axes[-1]: axis.set(xlabel="仿真时间 / s")
     save(fig, "13_actual_EEF_reference_motion.png")
@@ -798,10 +1054,12 @@ def _plot_results(pre, z, schedule, directory, run_name, completed):
     save(fig, "14_EEF_tracking_error.png")
 
     if schedule is not None:
+        interval = run_interval or (0, len(schedule["time"]))
+        selection = slice(*interval)
         fig, axes = plt.subplots(6, 1, figsize=(14, 13), sharex=True)
         for j, axis in enumerate(axes):
             for arm in range(2):
-                axis.plot(schedule["time"], schedule["mount_reference"][:, arm, j], label=f"基座{arm + 1}参考")
+                axis.plot(schedule["time"][selection], schedule["mount_reference"][selection, arm, j], label=f"基座{arm + 1}参考")
             axis.set(ylabel=f"{('x', 'y', 'z', 'Rx', 'Ry', 'Rz')[j]} / {'m' if j < 3 else 'rad'}")
         axes[-1].set(xlabel="仿真时间 / s")
         save(fig, "15_generated_mount_disturbance.png")

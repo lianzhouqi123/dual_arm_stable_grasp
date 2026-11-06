@@ -35,8 +35,16 @@ class ExperimentRuntime:
         self.bias = frozen.NominalArmBiasProvider(frozen.XML_DEFAULT, self.model)
         self.estimator = frozen.NominalPayloadGraspEstimator(
             calibration["mass"], calibration["com"], calibration["grasps"])
-        self.wrench_estimator = frozen.NominalWrenchEstimator(
-            ROOT / frozen.RELATIVE_ESTIMATOR_MODEL_SOURCE)
+        source_env = setup.get("existing_env")
+        self.measurement_adapter = getattr(source_env, "local_measurement_adapter", None)
+        from developsuit.p4_s3b.observer import (
+            GraspRotationMeasurementAdapter,
+            LocalGraspCalibratedWrenchEstimator,
+        )
+        nominal_xml = ROOT / frozen.RELATIVE_ESTIMATOR_MODEL_SOURCE
+        if not isinstance(self.measurement_adapter, GraspRotationMeasurementAdapter):
+            self.measurement_adapter = GraspRotationMeasurementAdapter(nominal_xml)
+        self.wrench_estimator = LocalGraspCalibratedWrenchEstimator(nominal_xml)
         if self.wrench_estimator.model_hash != setup["nominal_plant_hash"]:
             raise RuntimeError("nominal wrench estimator hash mismatch")
         self.smoothers = [frozen.CausalEEFPacketSmoother(frozen.COMM_SMOOTH_TICKS)

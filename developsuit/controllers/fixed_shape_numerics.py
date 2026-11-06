@@ -47,7 +47,7 @@ _contact = _specialize(observer.estimate_eef_contact_wrench_world,
 
 
 class FixedShapeWrenchEstimator(frozen.NominalWrenchEstimator):
-    # 只换局部三维乘减实现；两个 Observer 仍分别 forward，各自消费原相位传感器。
+    # 仅替换包内 wrench 运算；Observer 无 forward 或全局动态状态。
     estimate = _specialize(frozen.NominalWrenchEstimator.estimate,
         distal_subtree_dynamics_wrench_at_eef_world=_distal,
         estimate_eef_contact_wrench_world=_contact)

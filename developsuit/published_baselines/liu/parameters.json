@@ -1,0 +1,17 @@
+{
+  "status": "equation implementation; frozen-weld admission blocked",
+  "paper": "arXiv:2406.05613v4",
+  "correction_gain_k": 0.5,
+  "neighbor_gain_beta": 0.2,
+  "correction_update_s": 0.04,
+  "communication_s": 0.01,
+  "physics_and_velocity_servo_s": 0.001,
+  "minimum_jacobian_singular_value": 0.00001,
+  "object_environment_stiffness_SI": null,
+  "weld_stiffness_qualified": false,
+  "velocity_servo_gain_per_s": 40.0,
+  "hard_torque_limit_Nm": 80.0,
+  "parameter_candidate_budget": 1,
+  "full_baseline_tuning_runs": 0,
+  "note": "Paper experiment K examples are not transplanted into a rigid weld. Servo has nominal arm bias only, no Primary, H1, object tracking torque, or payload feedforward."
+}

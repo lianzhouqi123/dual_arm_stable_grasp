@@ -1,0 +1,10 @@
+<mujocoinclude>
+    <!-- 底盘外观统一缩放（X Y Z）：两台机器人及单臂模型共用这一处。
+         与参考 oscillation_base_grasp 的比例一致；仅缩放外观网格。 -->
+    <mesh name="omni_chassis_visual" file="omni_chassis/omni_chassis.obj"
+          scale="1.75 1.75 1.5"/>
+    <texture name="tex_omni_chassis" type="2d"
+             file="meshes/omni_chassis/omni_chassis_palette.png"/>
+    <material name="mat_omni_chassis" texture="tex_omni_chassis"
+              rgba="1 1 1 1" specular="0.25" shininess="0.35"/>
+</mujocoinclude>

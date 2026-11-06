@@ -10,6 +10,7 @@ import hashlib
 import json
 
 import secrets
+from dataclasses import dataclass
 
 from pathlib import Path
 
@@ -20,6 +21,8 @@ import mujoco.viewer
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
+
+LOCAL_ACCELERATION_SOURCE = "LOCAL_ACCELERATION_SENSOR_PROXY"
 
 CONTROL_DT = 0.001                         # 本地控制与 MuJoCo 仿真周期，单位 s，对应 1 kHz
 
@@ -177,7 +180,14 @@ from developsuit.communication.comm100_interface import CausalEEFPacketSmoother,
 
 from developsuit.controllers.rbf_v3 import ARM_JOINT_NAMES, ARM_ROOT_BODIES, EEF_FRAME_OFFSETS, GRIPPER_ROOT_BODIES, CommonPDConfig, MovingBasePinocchioArm, NominalPayloadGraspEstimator, RBFV3Controller, SQRT2, V3Config, FrozenTanhNormalizer, RBFV3LocalArm, LocalArmResidualConfig, RBFBlock
 
-from developsuit.observers.contact_wrench_observer import distal_subtree_dynamics_wrench_at_eef_world, estimate_eef_contact_wrench_world, site_weld_torque_multiplier_to_physical_map_world
+from developsuit.observers.contact_wrench_observer import (
+    LocalMeasurementPacket,
+    LocalNominalInertia,
+    distal_subtree_dynamics_wrench_at_eef_world,
+    distal_subtree_dynamics_wrench_from_measurement,
+    estimate_eef_contact_wrench_world,
+    site_weld_torque_multiplier_to_physical_map_world,
+)
 
 from developsuit.utils.mujoco_compat import fill_full_mass_matrix
 
@@ -883,6 +893,7 @@ class _StandalonePregraspEnv:
 
 def _run_precontroller_from_zero(
     xml: Path, *, enable_viewer: bool, mismatch: Mapping[str, Any] | None = None,
+    measurement_adapter_type: type | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, Any], _StandalonePregraspEnv]:
     """Simulate the frozen hold/align/close pregrasp protocol with a real controller."""
     env = _StandalonePregraspEnv(xml, enable_viewer=enable_viewer, mismatch=mismatch)
@@ -910,7 +921,19 @@ def _run_precontroller_from_zero(
             return np.asarray(env.data.qpos[object_qpos_address:object_qpos_address + 7]).copy()
 
         def step_and_record(target: np.ndarray) -> None:
+            last_pregrasp = len(time_rows) == ACTIVE_START_INDEX - 1
+            if last_pregrasp:
+                measurement_q, measurement_dq = env.data.qpos.copy(), env.data.qvel.copy()
+                measurement_time = float(env.data.time)
             env.step(target)
+            if last_pregrasp:
+                # Preserve the final actually completed sensor sample before
+                # weld activation's forward overwrites MuJoCo's derived arrays.
+                adapter_type = measurement_adapter_type or LocalMeasurementAdapter
+                env.local_measurement_adapter = adapter_type(xml)
+                env.local_measurement_adapter.collect_local_measurement_packets(
+                    env.model, env.data, sample_qpos=measurement_q,
+                    sample_qvel=measurement_dq, sample_time=measurement_time)
             time_rows.append(float(env.data.time))
             qpos_rows.append(np.asarray(env.data.qpos).copy())
             qvel_rows.append(np.asarray(env.data.qvel).copy())
@@ -1000,19 +1023,46 @@ def _run_precontroller_from_zero(
         if not succeeded:
             env.close()
 
-class NominalWrenchEstimator:
-    """Frozen wrench estimator evaluated on the static nominal MJCF.
+class CausalAccelerationEstimator:
+    """One-step causal finite-difference estimator for audit and hardware design."""
 
-    Only measured quantities are taken from the running plant (wrist F/T sensor
-    readings and kinematics); inertias and the weld torque calibration always
-    come from the unperturbed nominal model, so a plant-side mass/COM mismatch
-    can never change the controller's wrench estimate.
+    def __init__(self, dt: float = CONTROL_DT) -> None:
+        self.dt = float(dt)
+        if not np.isfinite(self.dt) or self.dt <= 0.0:
+            raise ValueError("causal acceleration dt must be positive and finite")
+        self._previous: tuple[np.ndarray, np.ndarray] | None = None
+
+    def update(self, joint_velocity: Sequence[float], base_twist_world: Sequence[float]) -> tuple[np.ndarray, np.ndarray, bool]:
+        dq = np.asarray(joint_velocity, dtype=float).reshape(6).copy()
+        twist = np.asarray(base_twist_world, dtype=float).reshape(6).copy()
+        if not np.isfinite(np.r_[dq, twist]).all():
+            raise ValueError("causal acceleration input must be finite")
+        if self._previous is None:
+            joint_acceleration = np.zeros(6)
+            base_acceleration = np.zeros(6)
+            initialized = False
+        else:
+            old_dq, old_twist = self._previous
+            joint_acceleration = (dq - old_dq) / self.dt
+            # Both samples are world-aligned project twists.  The explicit
+            # difference avoids mixing a body-frame angular rate with a world
+            # linear rate; no future sample or zero-phase filter is used.
+            base_acceleration = (twist - old_twist) / self.dt
+            initialized = True
+        self._previous = (dq, twist)
+        return joint_acceleration, base_acceleration, initialized
+
+
+class LocalMeasurementAdapter:
+    """Simulation-only acquisition boundary for each arm's completed sample.
+
+    This is the only Observer-related object allowed to read plant MjData.
+    Its body acceleration channels are explicit additional sensor proxies.
     """
 
     def __init__(self, xml: Path) -> None:
         self.model = mujoco.MjModel.from_xml_path(str(xml))
         self.model.opt.timestep = CONTROL_DT
-        self.data = mujoco.MjData(self.model)
         self.force_ids = [_named_id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, name)
                           for name in ("F_eef_left", "F_eef_left_2")]
         self.torque_ids = [_named_id(self.model, mujoco.mjtObj.mjOBJ_SENSOR, name)
@@ -1023,55 +1073,144 @@ class NominalWrenchEstimator:
                           for name in EEF_SITES]
         self.equality_ids = [_named_id(self.model, mujoco.mjtObj.mjOBJ_EQUALITY, name)
                              for name in GRASP_WELD_EQUALITIES]
-        self.object_site_ids = [int(self.model.eq_obj2id[value]) for value in self.equality_ids]
         self.subtree_ids = [_descendants(self.model, int(self.model.site_bodyid[site]))
                             for site in self.wrench_sites]
+        self.root_ids = [_named_id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
+                         for name in ARM_ROOT_BODIES]
+        self.joint_ids = [np.asarray([_named_id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
+                                      for name in names], dtype=int)
+                          for names in (ARM1_JOINTS, ARM2_JOINTS)]
+        self.dof_adrs = [np.asarray(self.model.jnt_dofadr[ids], dtype=int)
+                         for ids in self.joint_ids]
+        self.qpos_adrs = [np.asarray(self.model.jnt_qposadr[ids], dtype=int)
+                          for ids in self.joint_ids]
+        self.local_joint_ids = [np.asarray([j for j in range(self.model.njnt)
+            if int(self.model.jnt_bodyid[j]) in _descendants(self.model, root)], dtype=int)
+            for root in self.root_ids]
+        self._causal = [CausalAccelerationEstimator() for _ in range(2)]
         self.model_hash = _plant_parameter_hash(self.model)
         self.estimate_count = 0
+        self.last_packets: tuple[LocalMeasurementPacket, ...] | None = None
 
-    def estimate(self, plant_model: mujoco.MjModel, plant_data: mujoco.MjData) -> np.ndarray:
-        """Return the two estimated gripper-on-payload wrenches at the EEF, world frame."""
-        self.data.qpos[:] = plant_data.qpos
-        self.data.qvel[:] = plant_data.qvel
-        self.data.ctrl[:] = plant_data.ctrl
-        self.data.qfrc_applied[:] = plant_data.qfrc_applied
-        self.data.xfrc_applied[:] = plant_data.xfrc_applied
-        self.data.eq_active[:] = plant_data.eq_active
-        self.data.time = float(plant_data.time)
-        mujoco.mj_forward(self.model, self.data)
-        wrenches = np.zeros((2, 6))
+    @staticmethod
+    def _body_twist_world(model: mujoco.MjModel, data: mujoco.MjData, body_id: int) -> np.ndarray:
+        velocity = np.zeros(6)
+        mujoco.mj_objectVelocity(model, data, mujoco.mjtObj.mjOBJ_BODY, body_id, velocity, 0)
+        linear_at_origin = velocity[3:] + np.cross(velocity[:3], data.xpos[body_id]-data.xipos[body_id])
+        return np.r_[linear_at_origin, velocity[:3]]
+
+    def collect_local_measurement_packets(
+        self, plant_model: mujoco.MjModel, plant_data: mujoco.MjData,
+        *, sample_qpos=None, sample_qvel=None, sample_time=None,
+    ) -> tuple[LocalMeasurementPacket, LocalMeasurementPacket]:
+        """Read one completed sample into two arm-owned immutable packets."""
+        packets = []
+        qpos = plant_data.qpos if sample_qpos is None else sample_qpos
+        qvel = plant_data.qvel if sample_qvel is None else sample_qvel
+        sample_time = float(plant_data.time) if sample_time is None else float(sample_time)
         for arm in range(2):
-            raw = np.r_[
-                _sensor_data(plant_model, plant_data, self.force_ids[arm]),
-                _sensor_data(plant_model, plant_data, self.torque_ids[arm]),
-            ]
-            distal = distal_subtree_dynamics_wrench_at_eef_world(
-                self.model, self.data, self.subtree_ids[arm],
-                plant_data.site_xpos[_named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, EEF_SITES[arm])],
-            )
-            torque_map = site_weld_torque_multiplier_to_physical_map_world(
-                plant_data.site_xmat[_named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, "eef_left_wrench" if arm == 0 else "eef_left_wrench_2")].reshape(3, 3),
-                plant_data.site_xmat[
-                    _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, EEF_SITES[arm])
-                ].reshape(3, 3),
-                float(self.model.eq_data[self.equality_ids[arm], 10]),
-            )
-            wrenches[arm] = estimate_eef_contact_wrench_world(
-                raw_sensor_wrench=raw,
-                sensor_rotation_world=plant_data.site_xmat[
-                    _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, "eef_left_wrench" if arm == 0 else "eef_left_wrench_2")
-                ].reshape(3, 3),
-                sensor_position_world=plant_data.site_xpos[
-                    _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, "eef_left_wrench" if arm == 0 else "eef_left_wrench_2")
-                ],
-                eef_position_world=plant_data.site_xpos[
-                    _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, EEF_SITES[arm])
-                ],
-                distal_dynamics_wrench_at_eef_world=distal,
-                contact_torque_map_world=torque_map,
-            )
+            force_id = _named_id(plant_model, mujoco.mjtObj.mjOBJ_SENSOR,
+                                 ("F_eef_left", "F_eef_left_2")[arm])
+            torque_id = _named_id(plant_model, mujoco.mjtObj.mjOBJ_SENSOR,
+                                  ("T_eef_left", "T_eef_left_2")[arm])
+            wrench_site = _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE,
+                                    ("eef_left_wrench", "eef_left_wrench_2")[arm])
+            eef_site = _named_id(plant_model, mujoco.mjtObj.mjOBJ_SITE, EEF_SITES[arm])
+            root = _named_id(plant_model, mujoco.mjtObj.mjOBJ_BODY, ARM_ROOT_BODIES[arm])
+            joint_q = np.asarray(qpos[self.qpos_adrs[arm]], dtype=float).copy()
+            joint_dq = np.asarray(qvel[self.dof_adrs[arm]], dtype=float).copy()
+            base_pose = np.r_[plant_data.xpos[root], plant_data.xquat[root]].astype(float)
+            base_twist = self._body_twist_world(plant_model, plant_data, root)
+            causal_qdd, causal_base_acc, _ = self._causal[arm].update(joint_dq, base_twist)
+            body_ids = self.subtree_ids[arm]
+            positions, rotations, velocities, accelerations = [], [], [], []
+            for body_id in body_ids:
+                body_id = int(body_id)
+                velocity = np.zeros(6)
+                acceleration = np.zeros(6)
+                mujoco.mj_objectVelocity(plant_model, plant_data, mujoco.mjtObj.mjOBJ_BODY,
+                                          body_id, velocity, 0)
+                mujoco.mj_objectAcceleration(plant_model, plant_data, mujoco.mjtObj.mjOBJ_BODY,
+                                              body_id, acceleration, 0)
+                positions.append(np.asarray(plant_data.xipos[body_id], dtype=float).copy())
+                rotations.append(np.asarray(plant_data.ximat[body_id], dtype=float).reshape(3, 3).copy())
+                velocities.append(velocity.copy())
+                accelerations.append(acceleration.copy())
+            packets.append(LocalMeasurementPacket(
+                arm=arm, timestamp=sample_time, sample_available_time=float(plant_data.time),
+                local_joint_position=qpos[self.model.jnt_qposadr[self.local_joint_ids[arm]]],
+                local_joint_velocity=qvel[self.model.jnt_dofadr[self.local_joint_ids[arm]]],
+                sensor_wrench=np.r_[_sensor_data(plant_model, plant_data, force_id),
+                                    _sensor_data(plant_model, plant_data, torque_id)],
+                sensor_position_world=np.asarray(plant_data.site_xpos[wrench_site], dtype=float),
+                sensor_rotation_world=np.asarray(plant_data.site_xmat[wrench_site], dtype=float).reshape(3, 3),
+                eef_position_world=np.asarray(plant_data.site_xpos[eef_site], dtype=float),
+                eef_rotation_world=np.asarray(plant_data.site_xmat[eef_site], dtype=float).reshape(3, 3),
+                weld_torque_scale=float(self.model.eq_data[self.equality_ids[arm], 10]),
+                body_ids=np.asarray(body_ids, dtype=int),
+                body_positions_world=np.asarray(positions), body_rotations_world=np.asarray(rotations),
+                body_velocities_world=np.asarray(velocities), body_accelerations_world=np.asarray(accelerations),
+                joint_position=joint_q, joint_velocity=joint_dq,
+                joint_acceleration_causal=causal_qdd,
+                base_pose_world=base_pose, base_twist_world=base_twist,
+                base_acceleration_causal=causal_base_acc,
+                acceleration_source=LOCAL_ACCELERATION_SOURCE,
+            ))
+        self.last_packets = tuple(packets)
+        return self.last_packets
+
+class NominalWrenchEstimator:
+    """Packet-only Newton--Euler observer; owns no MjData or solver state."""
+
+    def __init__(self, xml: Path) -> None:
+        model = mujoco.MjModel.from_xml_path(str(xml))
+        model.opt.timestep = CONTROL_DT
+        self.model_hash = _plant_parameter_hash(model)
+        self.estimate_count = 0
+        self._body_ids = []
+        local_models = []
+        for arm, name in enumerate(("eef_left_wrench", "eef_left_wrench_2")):
+            site = _named_id(model, mujoco.mjtObj.mjOBJ_SITE, name)
+            body_ids = tuple(_descendants(model, int(model.site_bodyid[site])))
+            self._body_ids.append(np.asarray(body_ids))
+            local_models.append(LocalNominalInertia(
+                arm=arm, body_ids=body_ids,
+                mass=tuple(float(model.body_mass[i]) for i in body_ids),
+                principal_inertia=tuple(tuple(float(v) for v in model.body_inertia[i]) for i in body_ids)))
+        self.local_models = tuple(local_models)
+
+    def estimate_arm(self, packet: LocalMeasurementPacket) -> np.ndarray:
+        """One arm's formal interface: one local sample plus fixed inertias."""
+        if not isinstance(packet, LocalMeasurementPacket):
+            raise TypeError("estimate_arm requires a LocalMeasurementPacket")
+        if not np.array_equal(packet.body_ids, self._body_ids[packet.arm]):
+            raise ValueError("packet distal subtree does not belong to this arm")
+        distal = distal_subtree_dynamics_wrench_from_measurement(self.local_models[packet.arm], packet)
+        torque_map = site_weld_torque_multiplier_to_physical_map_world(
+            packet.sensor_rotation_world, packet.eef_rotation_world, packet.weld_torque_scale)
+        wrench = estimate_eef_contact_wrench_world(
+            raw_sensor_wrench=packet.sensor_wrench,
+            sensor_rotation_world=packet.sensor_rotation_world,
+            sensor_position_world=packet.sensor_position_world,
+            eef_position_world=packet.eef_position_world,
+            distal_dynamics_wrench_at_eef_world=distal,
+            contact_torque_map_world=torque_map)
+        if not np.isfinite(wrench).all():
+            raise FloatingPointError("local physical observer produced non-finite wrench")
+        return wrench
+
+    def estimate(self, packets: Sequence[LocalMeasurementPacket]) -> np.ndarray:
+        """Batch wrapper; no information is exchanged between estimate_arm calls."""
+        if (not isinstance(packets, (tuple, list)) or len(packets) != 2
+                or any(not isinstance(p, LocalMeasurementPacket) for p in packets)
+                or {p.arm for p in packets} != {0, 1}):
+            raise TypeError("estimate requires one LocalMeasurementPacket per arm")
+        wrenches = np.empty((2, 6))
+        for packet in packets:
+            wrenches[packet.arm] = self.estimate_arm(packet)
         self.estimate_count += 1
         return wrenches
+
 
 def _validate_rbf_v3_configuration(configuration: Mapping[str, Any]) -> None:
     if float(configuration["dt"]) != RBF_DT or float(configuration["sigma"]) != RBF_SIGMA:
@@ -1106,5 +1245,6 @@ def _phase_b_controllers(configuration: Mapping[str, Any]) -> list[RBFV3LocalArm
             projection_radius=arm["projection_radius"], kv=np.asarray(arm["ks"]),
             kb=np.asarray(arm["kb"]), boundary_layer=np.asarray(arm["boundary_layer"]),
             sigma=float(configuration["sigma"]), dt=float(configuration["dt"]),
+            virtual_reference_kappa=float(configuration.get("virtual_reference_kappa", 0.0)),
         )))
     return controllers

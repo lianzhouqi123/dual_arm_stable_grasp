@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pinocchio as pin
+from scipy.spatial.transform import Rotation
 
 from developsuit.utils.pinocchio_dynamics import PinocchioArmDynamics
 from developsuit.utils.transform_utils import (
@@ -887,16 +888,22 @@ def object_inertia_command(estimate, common_twist: np.ndarray, common_equivalent
 
 def rigid_grasp_acceleration(estimate, object_acceleration: np.ndarray,
                              object_twist: np.ndarray, arm: int) -> np.ndarray:
-    """Map COM object acceleration to the selected rigid grasp EEF acceleration."""
+    """Map world classical COM acceleration to the selected rigid grasp EEF.
+
+    common_kinematics and the Newton-Euler command both refer to the COM.
+    Grasp transforms refer to the object origin O, so their world positions
+    must be measured from payload_COM_est before transporting acceleration.
+    Desired O-to-EEF reference generation uses its own unchanged O radius.
+    """
     pose = np.asarray(estimate.object_pose_est, dtype=float)
-    rotation = quat2mat(pose[3:])
-    radius = rotation @ np.asarray(estimate.grasp_transforms[arm, :3], dtype=float)
+    rotation = Rotation.from_quat(pose[[4, 5, 6, 3]]).as_matrix()
+    radius = (pose[:3] + rotation @ np.asarray(estimate.grasp_transforms[arm, :3], dtype=float)
+              - np.asarray(estimate.payload_COM_est, dtype=float))
+    acceleration = np.asarray(object_acceleration, dtype=float)
+    alpha = acceleration[3:]
     omega = np.asarray(object_twist, dtype=float)[3:]
-    block = np.eye(6)
-    block[:3, 3:] = -skew(radius)
-    block_dot = np.zeros((6, 6))
-    block_dot[:3, 3:] = -skew(np.cross(omega, radius))
-    return block @ np.asarray(object_acceleration, dtype=float) + block_dot @ np.asarray(object_twist, dtype=float)
+    return np.r_[acceleration[:3] + np.cross(alpha, radius)
+                 + np.cross(omega, np.cross(omega, radius)), alpha]
 
 
 def damped_minimum_norm(jacobian: np.ndarray, acceleration: np.ndarray, damping: float = 0.03) -> np.ndarray:
@@ -951,15 +958,15 @@ class V3Config:
 class ReachBandlimitedSelfInertiaV3(DeployableCommonPD):
     """V3 common object wrench plus local, 3 Hz reaching-filtered arm inertia.
 
-    Each arm call consumes its own Pinocchio evaluation.  No total-torque
-    filter or limiter is applied.  The reaching filter is shared by the two
-    arms and advances on arm 0 once per control tick, exactly as in V3.
+    Each arm call consumes its own Pinocchio evaluation and owns its 3 Hz
+    reaching-filter state. No total-torque filter or limiter is applied;
+    filter updates do not depend on the other arm's call order or state.
     """
 
     def __init__(self, pd_config: CommonPDConfig, v3_config: V3Config):
         super().__init__(pd_config)
         self.v3 = v3_config
-        self.reach_filter_state: np.ndarray | None = None
+        self.reach_filter_state_by_arm: dict[int, np.ndarray] = {}
         self.reach_filter_alpha = 1.0 - np.exp(-2.0 * np.pi * v3_config.reach_cutoff_hz * v3_config.control_dt)
         self.tick = 0
 
@@ -985,15 +992,13 @@ class ReachBandlimitedSelfInertiaV3(DeployableCommonPD):
                                          u_reach, cfg.body_inertia)
         effort = command["u_C_desired"]
         raw_reach = np.asarray(command["delta_a_C_reach"], dtype=float)
-        if arm == 0:
-            if self.reach_filter_state is None:
-                self.reach_filter_state = raw_reach.copy()
-            else:
-                self.reach_filter_state = (self.reach_filter_state
-                                           + self.reach_filter_alpha * (raw_reach - self.reach_filter_state))
-        if self.reach_filter_state is None:
-            raise RuntimeError("arm 0 must run before arm 1 on each tick")
-        filtered_reach = self.reach_filter_state.copy()
+        previous_reach = self.reach_filter_state_by_arm.get(arm)
+        if previous_reach is None:
+            self.reach_filter_state_by_arm[arm] = raw_reach.copy()
+        else:
+            self.reach_filter_state_by_arm[arm] = (previous_reach
+                + self.reach_filter_alpha * (raw_reach - previous_reach))
+        filtered_reach = self.reach_filter_state_by_arm[arm].copy()
         a_c_self = equivalent + filtered_reach
         a_o_self = np.linalg.solve(command["T_C"], a_c_self - command["T_C_dot"] @ command["V_o"])
         a_eef_self = rigid_grasp_acceleration(kwargs["estimate"], a_o_self, command["V_o"], arm)
@@ -1164,6 +1169,7 @@ class LocalArmResidualConfig:
     sigma: float = 1e-3
     dt: float = 1e-3
     tau_abort: np.ndarray | None = None
+    virtual_reference_kappa: float = 0.0
 
     def __post_init__(self) -> None:
         required = ("q", "dq", "qddot", "base_twist", "gravity")
@@ -1196,8 +1202,13 @@ class LocalArmResidualConfig:
 class VirtualJointReference:
     """Causal V3 self-motion reference, initialized once without phase resets."""
 
-    def __init__(self, dt: float = 1e-3) -> None:
+    def __init__(self, dt: float = 1e-3, *, kappa: float = 0.0) -> None:
         self.dt = float(dt)
+        self.kappa = float(kappa)
+        if not np.isfinite(self.dt) or self.dt <= 0:
+            raise ValueError("virtual reference dt must be positive finite")
+        if not np.isfinite(self.kappa) or self.kappa < 0:
+            raise ValueError("virtual reference kappa must be nonnegative finite")
         self._qdot_r: np.ndarray | None = None
 
     @property
@@ -1209,8 +1220,14 @@ class VirtualJointReference:
         acceleration = _finite(qddot_star, (6,), "qddot_star")
         if self._qdot_r is None:
             self._qdot_r = dq.copy()
-        else:
+        elif self.kappa == 0.0:
             self._qdot_r = self._qdot_r + self.dt * acceleration
+        else:
+            # Implicit Euler for w_dot = a_q_cmd + kappa * (dq - w).
+            # Only the reference state receives this term; qddot_star remains
+            # the final acceleration used by nominal inertia and RBF features.
+            self._qdot_r = (self._qdot_r + self.dt * acceleration
+                            + self.dt * self.kappa * dq) / (1.0 + self.dt * self.kappa)
         return {"qdot_r": self._qdot_r.copy(), "s_E": dq - self._qdot_r,
                 "qddot_star": acceleration.copy()}
 
@@ -1220,7 +1237,7 @@ class LocalArmResidualAdaptationV2:
 
     def __init__(self, config: LocalArmResidualConfig) -> None:
         self.config = config
-        self.reference = VirtualJointReference(config.dt)
+        self.reference = VirtualJointReference(config.dt, kappa=config.virtual_reference_kappa)
         self.weights = {name: np.zeros((self._feature_size(name), 6), dtype=np.float64)
                         for name in ("M", "C", "B", "G")}
         self.projection_count = {name: 0 for name in self.weights}

@@ -89,8 +89,9 @@ def calculate_phase_metrics(arrays, schedule, phase_names, dt, *,
 
 
 def format_phase_metrics_markdown(metrics, run_name, completed):
+    status = metrics.get('run_description', '完整36秒') if completed else '提前停止，仅评价本次已有样本'
     lines = [f'# 分阶段跟踪与Physical Internal评价：{run_name}', '',
-             f"运行状态：{'完整36秒' if completed else '提前停止，仅评价本次已有样本'}。", '',
+             f"运行状态：{status}。", '',
              'RMS采用1kHz等步长矩形积分：sqrt(Σ||向量||²·dt / (N·dt))，T=N·dt；不对三个轴再取平均。',
              '样本由global_index对应的真实任务phase_id选取；下列区间为物理输入时刻的左闭右开区间。',
              '姿态沿用原object_error：e_R=log(R_d R_oᵀ)的短弧SO(3)旋转向量，不是欧拉角之差。',

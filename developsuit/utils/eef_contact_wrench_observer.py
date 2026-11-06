@@ -12,10 +12,93 @@ reported about the configured EEF reference point.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Optional
 
 import mujoco
 import numpy as np
+
+
+@dataclass(frozen=True)
+class LocalMeasurementPacket:
+    """One arm's causal measurement snapshot consumed by the formal observer.
+
+    The packet is deliberately arm-local.  ``body_*`` arrays contain only the
+    selected distal subtree and are expressed in the world frame at the
+    completed physical-sample timestamp.  In this simulator they are sourced
+    by the explicit ``LOCAL_ACCELERATION_SENSOR_PROXY`` adapter; hardware
+    deployment would require equivalent local IMU/rigid-body acceleration
+    channels.  No MuJoCo model/data object is retained in this interface.
+    """
+
+    arm: int
+    timestamp: float
+    sensor_wrench: np.ndarray
+    sensor_position_world: np.ndarray
+    sensor_rotation_world: np.ndarray
+    eef_position_world: np.ndarray
+    eef_rotation_world: np.ndarray
+    weld_torque_scale: float
+    body_ids: np.ndarray
+    body_positions_world: np.ndarray
+    body_rotations_world: np.ndarray
+    body_velocities_world: np.ndarray
+    body_accelerations_world: np.ndarray
+    joint_position: np.ndarray
+    joint_velocity: np.ndarray
+    joint_acceleration_causal: np.ndarray
+    base_pose_world: np.ndarray
+    base_twist_world: np.ndarray
+    base_acceleration_causal: np.ndarray
+    local_joint_position: np.ndarray
+    local_joint_velocity: np.ndarray
+    sample_available_time: float
+    acceleration_source: str = "LOCAL_ACCELERATION_SENSOR_PROXY"
+
+    def __post_init__(self) -> None:
+        arrays = {
+            "sensor_wrench": (6,), "sensor_position_world": (3,),
+            "sensor_rotation_world": (3, 3), "eef_position_world": (3,),
+            "eef_rotation_world": (3, 3),
+            "body_ids": (len(np.asarray(self.body_ids).reshape(-1)),),
+            "body_positions_world": (len(np.asarray(self.body_ids).reshape(-1)), 3),
+            "body_rotations_world": (len(np.asarray(self.body_ids).reshape(-1)), 3, 3),
+            "body_velocities_world": (len(np.asarray(self.body_ids).reshape(-1)), 6),
+            "body_accelerations_world": (len(np.asarray(self.body_ids).reshape(-1)), 6),
+            "joint_position": (6,), "joint_velocity": (6,),
+            "joint_acceleration_causal": (6,), "base_pose_world": (7,),
+            "base_twist_world": (6,), "base_acceleration_causal": (6,),
+        }
+        arrays["local_joint_position"] = np.asarray(self.local_joint_position).shape
+        arrays["local_joint_velocity"] = arrays["local_joint_position"]
+        for name, shape in arrays.items():
+            value = np.asarray(getattr(self, name), dtype=np.int64 if name == "body_ids" else np.float64)
+            if value.shape != shape or not np.all(np.isfinite(value)):
+                raise ValueError(f"{name} must be finite with shape {shape}, got {value.shape}")
+            value = value.copy()
+            value.setflags(write=False)
+            object.__setattr__(self, name, value)
+        if self.arm not in (0, 1) or int(self.arm) != self.arm or not np.isfinite(float(self.timestamp)):
+            raise ValueError("invalid local packet arm or timestamp")
+        object.__setattr__(self, "arm", int(self.arm))
+        if (not np.isfinite(float(self.sample_available_time))
+                or self.sample_available_time + 1e-9 < self.timestamp):
+            raise ValueError("measurement cannot be available before its sample timestamp")
+        if not np.isfinite(float(self.weld_torque_scale)):
+            raise ValueError("weld_torque_scale must be finite")
+        if self.acceleration_source not in {
+            "LOCAL_ACCELERATION_SENSOR_PROXY", "LOCAL_CAUSAL_KINEMATICS"
+        }:
+            raise ValueError("unknown local acceleration source")
+
+
+@dataclass(frozen=True)
+class LocalNominalInertia:
+    """Immutable static inertias for exactly one arm's distal subtree."""
+    arm: int
+    body_ids: tuple[int, ...]
+    mass: tuple[float, ...]
+    principal_inertia: tuple[tuple[float, float, float], ...]
 
 
 def _quaternion_product(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -195,6 +278,36 @@ def distal_subtree_dynamics_wrench_at_eef_world(
             angular_velocity_world=velocity_at_com[:3],
             spatial_acceleration_at_com_world=acceleration_at_com,
             reference_point_world=eef_position,
+        )
+    return result
+
+
+def distal_subtree_dynamics_wrench_from_measurement(
+    model: mujoco.MjModel | LocalNominalInertia,
+    packet: LocalMeasurementPacket,
+) -> np.ndarray:
+    """Compute the same complete distal wrench from one local packet.
+
+    ``model`` supplies only frozen nominal masses and principal inertias.  All
+    kinematic velocities/accelerations come from ``packet``; this function does
+    not call MuJoCo forward dynamics or read any constraint-force array.
+    """
+    result = np.zeros(6, dtype=np.float64)
+    for index, body_id_value in enumerate(packet.body_ids):
+        body_id = int(body_id_value)
+        mass = float(model.mass[index] if isinstance(model, LocalNominalInertia) else model.body_mass[body_id])
+        if mass <= 0.0:
+            continue
+        rotation = packet.body_rotations_world[index]
+        diagonal = model.principal_inertia[index] if isinstance(model, LocalNominalInertia) else model.body_inertia[body_id]
+        inertia_world = rotation @ np.diag(diagonal) @ rotation.T
+        result += rigid_body_inertial_wrench_at_reference_world(
+            mass=mass,
+            inertia_world=inertia_world,
+            com_position_world=packet.body_positions_world[index],
+            angular_velocity_world=packet.body_velocities_world[index, :3],
+            spatial_acceleration_at_com_world=packet.body_accelerations_world[index],
+            reference_point_world=packet.eef_position_world,
         )
     return result
 

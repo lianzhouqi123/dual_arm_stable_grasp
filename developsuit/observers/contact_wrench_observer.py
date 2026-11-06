@@ -4,7 +4,10 @@ The convention is world-frame ``[Fx,Fy,Fz,Tx,Ty,Tz]`` at the configured EEF
 reference point.  No constraint-force array is exposed by this interface.
 """
 from developsuit.utils.eef_contact_wrench_observer import (
+    LocalMeasurementPacket,
+    LocalNominalInertia,
     distal_subtree_dynamics_wrench_at_eef_world,
+    distal_subtree_dynamics_wrench_from_measurement,
     estimate_eef_contact_wrench_world,
     rigid_body_inertial_wrench_at_reference_world,
     rotate_wrench_to_world,
@@ -20,7 +23,10 @@ __all__ = [
     "WRENCH_COMPONENT_ORDER",
     "WRENCH_FRAME",
     "WRENCH_REFERENCE_POINT",
+    "LocalMeasurementPacket",
+    "LocalNominalInertia",
     "distal_subtree_dynamics_wrench_at_eef_world",
+    "distal_subtree_dynamics_wrench_from_measurement",
     "estimate_eef_contact_wrench_world",
     "rigid_body_inertial_wrench_at_reference_world",
     "rotate_wrench_to_world",
