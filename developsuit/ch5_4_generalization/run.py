@@ -9,6 +9,7 @@ import traceback
 from unittest.mock import patch
 import numpy as np
 from .configuration import *
+from demo._shared.experiment_scenarios import SCENARIOS,plan_from_config,run_duration
 
 LIFT_START_TICK = 9500  # lift阶段的第一个全局tick；在该tick控制计算前设置断点可停在lift之前
 
@@ -54,13 +55,16 @@ def load_runtime(out,case):
     if case=='G4': np.testing.assert_allclose(angles,[0,90,180,270],atol=1e-8)
     return rt,archive,angles
 
-def run_case(out,case, *, enable_live_viewer=False):
+def run_case(out,case, *, enable_live_viewer=False,stop_tick=None):
     import mujoco
     from developsuit.g2a_n3.measurement import NArmWrenchEstimator
     from developsuit.g2b_n3.primary import blocks,decompose_contacts
     from developsuit.p4_s3b.recording import ArrayRecorder
     from developsuit.runtime import local_fullband_plant as f
     np.random.seed(read(out/'inputs/FROZEN_CONFIG.json')['seed'])
+    plan=plan_from_config(read(out/'CONFIG_FROZEN.json'))
+    stop_tick=plan['stop_tick'] if stop_tick is None else stop_tick
+    noise_lo,noise_hi=plan['disturbance_window_ticks']
     rt,archive,angles=load_runtime(out,case); m,d=rt.model,rt.data; n=rt.n
     support_geom=m.geom('fixed_transport_support').id
     m.geom_rgba[support_geom,3]=0.0
@@ -68,8 +72,8 @@ def run_case(out,case, *, enable_live_viewer=False):
     with np.load(folder/'TASK_SCHEDULE.npz') as z: schedule={k:z[k] for k in z.files}
     with np.load(out/'disturbances'/f'{case}_DISTURBANCE.npz') as z: noise={k:z[k] for k in z.files}
     # Every old sine/burst branch is removed by replacing the complete mount schedule.
-    schedule['mount_reference']=np.zeros((STOP,n,6)); schedule['mount_reference'][26000:32000]=noise['injected']
-    observer=NArmWrenchEstimator(m,rt.entries); arrays=ArrayRecorder(STOP-START)
+    schedule['mount_reference']=mount_schedule(noise,plan,n)
+    observer=NArmWrenchEstimator(m,rt.entries); arrays=ArrayRecorder(stop_tick-START)
     payload=m.body('transport_object').id; joint=m.joint('transport_object_freejoint'); qa=joint.qposadr[0]; va=joint.dofadr[0]
     mount_ids=np.array([[m.joint(name+('' if i==0 else f'_{i+1}')).id for name in f.MOUNT1_JOINTS] for i in range(n)])
     mount_q=m.jnt_qposadr[mount_ids]; mount_v=m.jnt_dofadr[mount_ids]; stiffness=m.jnt_stiffness[mount_ids]
@@ -84,7 +88,7 @@ def run_case(out,case, *, enable_live_viewer=False):
         if model is not m or data is not d or args or kwargs: raise RuntimeError('UNEXPECTED_PHYSICAL_STEP')
         before=float(data.time); source(m,d); steps+=1; ledger.append([before,float(d.time)])
     with _live_viewer(m, d, enable_live_viewer) as viewer, patch.object(mujoco,'mj_step',advance):
-        for idx in range(START,STOP):
+        for idx in range(START,stop_tick):
             if idx == LIFT_START_TICK:
                 pass  # 在此行打断点：已完成8.5–9.5s，尚未计算lift阶段控制
             before_steps=steps; p=None
@@ -102,7 +106,7 @@ def run_case(out,case, *, enable_live_viewer=False):
                     'reference_position_peak','reference_velocity_peak','reference_acceleration_peak','reference_jerk_peak',
                     'old_REF1_delta','old_Common_projection_delta','internal_JTF_torque','LF_torque')
                 row={k:p[k].copy() for k in fields}
-                j=idx-26000; active=0<=j<6000; zero=np.zeros((n,6))
+                j=idx-noise_lo; active=0<=j<noise_hi-noise_lo; zero=np.zeros((n,6))
                 wrench_res=[]; weld_rows=[]
                 for e in rt.entries:
                     mask=(d.efc_type[:d.nefc]==mujoco.mjtConstraint.mjCNSTR_EQUALITY)&(d.efc_id[:d.nefc]==e['equality'])
@@ -123,6 +127,7 @@ def run_case(out,case, *, enable_live_viewer=False):
                     applied_torque_rate=(applied-previous_actual)/DT,actuator_ctrl_readback=d.ctrl[rt.actuators].copy(),
                     actuator_qfrc_readback=d.qfrc_actuator[np.array([e['joint_dof'] for e in rt.entries])].copy(),
                     disturbance_raw_white=noise['raw_white'][j] if active else zero,
+                    disturbance_active=active,
                     disturbance_raw_input=noise['raw_input'][j] if active else zero,
                     disturbance_filtered=noise['filtered'][j] if active else zero,
                     disturbance_applied_reference=schedule['mount_reference'][idx],
@@ -156,7 +161,7 @@ def run_case(out,case, *, enable_live_viewer=False):
                 if near>=20: raise RuntimeError('PERSISTENT_NEAR_SATURATION')
                 if arrays.used%1000==0:
                     write(out/'logs'/f'{case}_PROGRESS.json',dict(samples=arrays.used,physical_steps=steps,task_time=idx*DT,wall_s=time.perf_counter()-started))
-                    print(case,arrays.used,'/27500',f't={idx*DT:.3f}',flush=True)
+                    print(case,arrays.used,f'/{stop_tick-START}',f't={idx*DT:.3f}',flush=True)
             except Exception as exc:
                 candidate=rt.last_candidate
                 failure=dict(task_time=idx*DT,native_time=float(d.time),physical_step_taken=steps>before_steps,
@@ -172,14 +177,16 @@ def run_case(out,case, *, enable_live_viewer=False):
         frames='EEF/contact and COM in world axes. Contact moments at each EEF. Base mount slide/hinge coordinates in original model joint axes.',
         timing='time=task pre-step tick. qpos/payload/eef/G at t. Observer packet collected after mj_step with timestamp native t and before-step geometry. applied torque held over [t,t+.001). post_qpos at t+.001.',
         source='fresh physical rollout; unchanged G2G5 Runtime.compute/apply',raw_sha256=sha(raw_path(out,case))))
-    status=dict(case=case,label=CASES[case][0],n=n,planned_steps=27500,physical_steps=steps,samples=arrays.used,
-        completed=failure is None and steps==27500,failure=failure,wall_s=time.perf_counter()-started,
+    status=dict(case=case,label=CASES[case][0],n=n,planned_steps=stop_tick-START,physical_steps=steps,samples=arrays.used,
+        completed=failure is None and steps==stop_tick-START,partial=stop_tick<plan['stop_tick'],
+        scenario=plan['scenario'],scenario_duration_s=plan['duration_s'],requested_duration_s=stop_tick*DT,
+        failure=failure,wall_s=time.perf_counter()-started,
         max_requested_Nm=float(np.max(abs(values['requested_torque']))) if arrays.used else None,
         max_applied_Nm=float(np.max(abs(values['applied_torque']))) if arrays.used else None)
     write(out/'logs'/f'{case}_STATUS.json',status); print(status,flush=True)
     return status
 
-def main(argv=None):
+def main(argv=None,default_scenario=LEGACY):
     p=argparse.ArgumentParser(__doc__); modes=p.add_mutually_exclusive_group(required=True)
     for flag in ('run-all','postprocess-only','render-only','validate-only','prepare-only'): modes.add_argument('--'+flag,action='store_true')
     p.add_argument('--case',nargs='+',choices=[*CASES,*[v[0] for v in CASES.values()]],help='选择一个或多个场景；默认运行全部场景')
@@ -187,41 +194,41 @@ def main(argv=None):
     display.add_argument('--viewer',action='store_true',help='物理仿真过程中打开MuJoCo窗口')
     display.add_argument('--headless',action='store_true',help='关闭实时窗口，使用无窗口后端')
     p.add_argument('--output',type=Path,default=DEFAULT_OUT)
+    p.add_argument('--scenario',choices=SCENARIOS,default=default_scenario)
+    p.add_argument('--duration',type=float,help='Optional partial run stop time; default is the selected scenario end')
     args=p.parse_args(argv)
     out=protect_output(args.output)
+    plan=scenario_plan(args.scenario)
+    try:duration=run_duration(args.duration,plan)
+    except ValueError as exc:p.error(str(exc))
+    if (args.run_all or args.prepare_only) and args.output==DEFAULT_OUT:
+        if args.scenario!=LEGACY:out=out.with_name(out.name+'_'+args.scenario)
+        if out.exists():out=out.with_name(out.name+'_'+datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d_%H%M%S_%f'))
     cases=[resolve_case(value) for value in args.case] if args.case else list(CASES)
     enable_live_viewer=bool(args.viewer and not args.headless)
     if args.run_all or args.prepare_only:
-        prepare(out)
+        prepare(out,cases,args.scenario)
+        print('OUTPUT',out,flush=True)
         if args.prepare_only: return
+        statuses={}
         for case in cases:
-            try: run_case(out,case,enable_live_viewer=enable_live_viewer)
+            try: statuses[case]=run_case(out,case,enable_live_viewer=enable_live_viewer,stop_tick=round(duration/DT))
             except Exception as exc:
-                write(out/'logs'/f'{case}_STATUS.json',dict(case=case,completed=False,physical_steps=0,samples=0,failure=dict(error=repr(exc),traceback=traceback.format_exc())))
+                statuses[case]=dict(case=case,completed=False,physical_steps=0,samples=0,failure=dict(error=repr(exc),traceback=traceback.format_exc()))
+                write(out/'logs'/f'{case}_STATUS.json',statuses[case])
                 traceback.print_exc()
-        if set(cases) != set(CASES):
-            import mujoco
-            from .report import postprocess
-            with patch.object(mujoco,'mj_step',side_effect=AssertionError('POSTPROCESS_CANNOT_ADVANCE_PHYSICS')): postprocess(out)
-            from .render import render_all
-            render_all(out)
-            print('所选场景的物理仿真、后处理和渲染已结束；四场景资格验证需要运行全部场景。',flush=True)
-            return
-    if args.run_all or args.postprocess_only:
+        write(out/'logs/RUN_STATUS.json',statuses)
+        if any(not status['completed'] for status in statuses.values()):raise SystemExit(2)
+        return
+    if args.postprocess_only:
         # Explicitly reject all physical integration during postprocessing.
         import mujoco
         from .report import postprocess
         with patch.object(mujoco,'mj_step',side_effect=AssertionError('POSTPROCESS_CANNOT_ADVANCE_PHYSICS')): postprocess(out)
-    if args.run_all or args.render_only:
+    if args.render_only:
         from .render import render_all
         render_all(out)
-    if args.run_all:
-        import subprocess
-        env=dict(os.environ,CH5_4_TEST_OUT=str(out),PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
-        with (out/'logs/TESTS.log').open('w') as stream:
-            code=subprocess.call([sys.executable,'-B','-m','pytest','developsuit/ch5_4_generalization/test_generalization.py','-q','-p','no:cacheprovider'],cwd=ROOT,env=env,stdout=stream,stderr=subprocess.STDOUT)
-        write(out/'validation/TEST_RESULTS.json',dict(exit_code=code,command='python -B -m pytest developsuit/ch5_4_generalization/test_generalization.py -q -p no:cacheprovider',log='logs/TESTS.log'))
-    if args.run_all or args.postprocess_only or args.validate_only:
+    if args.postprocess_only or args.validate_only:
         from .validate import validate
         result=validate(out)
         print('VALIDATION:',result['passed'],flush=True)

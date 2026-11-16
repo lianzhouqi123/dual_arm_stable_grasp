@@ -7,6 +7,7 @@ from unittest.mock import patch
 from contextlib import ExitStack
 import numpy as np
 from .common import METHODS, read, sha, write
+from demo._shared.experiment_scenarios import plan_from_config,run_duration,noise_kwargs,mount_schedule
 
 def backend(out):
     from demo._ablation_b.runtime import backend as load
@@ -25,13 +26,13 @@ def preflight(out):
     from developsuit.published_baselines_v4.carriero_2025.controller import internal_projector,Estimator
     from developsuit.utils.base_disturbance import filtered_white_noise
     cfg=read(out/'EXPERIMENT_CONFIGURATION.json')
-    z=filtered_white_noise(seed=cfg['white_noise_seed'],dt=.001,count=6000,
-        std_m_rad=[.01,.01,.01,*cfg['white_noise_rotation_std_rad']],cutoff_hz=10.,ramp_s=.5,clip_sigma=3.)
-    mount=np.zeros((36000,2,6));mount[26000:32000]=z['injected']
+    plan=plan_from_config(cfg)
+    z=filtered_white_noise(**noise_kwargs(cfg))
+    mount=mount_schedule(z,plan)
     np.savez_compressed(out/'raw/frozen_disturbance.npz',**z,mount_reference=mount,
         bounded=np.clip(z['filtered'],-3*np.asarray(z['stationary_target_std_m_rad']),3*np.asarray(z['stationary_target_std_m_rad'])),
         unscaled_lowpass=z['filtered']/z['raw_input_std_m_rad'],
-        time=np.arange(36000)*.001,global_index=np.arange(36000))
+        time=np.arange(plan['stop_tick'])*.001,global_index=np.arange(plan['stop_tick']))
     xml=run.base.frozen.mujoco.MjModel.from_xml_path(str(run.base.XML_PATH))
     body=xml.body('transport_object').id
     np.testing.assert_allclose(LOCAL_KP,run.base.LOCAL_EEF_KP,rtol=0,atol=0)
@@ -66,7 +67,8 @@ def preflight(out):
         sos=z['filter_sos'],initial_filter_state=z['initial_filter_state'],warmup_samples=z['warmup_samples'],
         calibration='input STD = target output STD / sqrt(sum(impulse_response**2)); no finite-window normalization',
         target_STD_m_rad=z['stationary_target_std_m_rad'],filtered_realized_STD=z['filtered_realized_std_m_rad'],
-        actual_6s_input_STD=np.std(z['injected'],axis=0),actual_peak=z['applied_peak_m_rad'],
+        scenario=plan['scenario'],disturbance_window_ticks=plan['disturbance_window_ticks'],
+        actual_window_input_STD=np.std(z['injected'],axis=0),actual_peak=z['applied_peak_m_rad'],
         envelope='0.5s quintic at both ends',clip_sigma=3.,
         interface='mount reference converted to qfrc_applied[mount_dofs] = mount_stiffness * reference; actual base displacement is a plant response, not an imposed position',
         sha256=sha(out/'raw/frozen_disturbance.npz')))
@@ -89,7 +91,7 @@ def preflight(out):
       'Liu原论文参考：根目录Distributed Motion Control...pdf及P7-C0 LIU_FORMULA_TO_CODE.md；Carriero：ECC2025 pp705–710原PDF及P7-C3公式映射，V4/P7-C5下层替换已披露。',
       '历史适配参数冻结在本轮前，绝不根据本轮Circle/Disturbance成绩选择。']
     (out/'audit/baseline_fidelity_and_adaptation.md').write_text('\n'.join(lines)+'\n')
-    (out/'audit/comparison_conditions.md').write_text('''# 比较条件与测量定义
+    conditions='''# 比较条件与测量定义
 
 Proposed = 当前G2–G5 Primary NTSMC + 线性功率对偶A4 + 本地EEF P/D + 原RBF执行。生产主入口和比较入口均调用同一个attach_a4(group=B0)，参数/源码见config及source_snapshot。
 **实际冻结Secondary Relative/REF1与Common执行投影均关闭。任务文本提及的100Hz Relative/Common不属于当前生产版本，因此没有为本实验重新开启；Primary保留100Hz双臂协调。**
@@ -107,9 +109,14 @@ Force/Moment RMS=sqrt(sum_k,sum_i ||vector_i||²/(N*2))；旧堆叠RMS除以sqrt
 Applied torque取每物理步求解得到的actuator_force，并保存qfrc_actuator交叉读数。torque-rate先在连续记录上作1ms差分，再截窗，首帧借用前一物理步真实applied；正式聚合为sqrt(sum over N*12 joints/(N*12))，另存堆叠版本与每臂版本。Peak为最大绝对关节分量，另存范数峰。
 Circle用整数索引[17000,25000)，Disturbance用[26000,32000)，完整8000/6000点。不完整记N/A。
 MONITOR_ONLY只在隔离比较进程把白名单阈值raise替换为事件记录，原谓词/方程/参数不变；XML、weld、摩擦、惯量、阻尼、求解器不改；数值失效仍终止。阈值合规、数值完成和跟踪达标分别评价。
-''')
+'''
+    conditions=conditions.replace('36s/1ms',f"{plan['duration_s']:g}s/1ms")
+    if plan['scenario']=='circle_with_noise':
+        conditions=conditions.replace('Circle用整数索引[17000,25000)，Disturbance用[26000,32000)，完整8000/6000点。不完整记N/A。',
+            'CircleWithNoise用整数索引[17000,25000)，完整8000点；circle跟踪与滤波白噪声同时施加；25s结束，不执行后续阶段。')
+    (out/'audit/comparison_conditions.md').write_text(conditions)
 
-def worker(out,method,duration):
+def worker(out,method,duration=None):
     import mujoco
     from demo._comparison import engine
     run=backend(out)
@@ -119,6 +126,7 @@ def worker(out,method,duration):
     from developsuit.published_baselines_v2.communication import CausalBus as LiuBus
     from developsuit.published_baselines_v4.carriero_2025.controller import CausalBus as CarrieroBus
     internal=METHODS[method];cfg=read(out/'EXPERIMENT_CONFIGURATION.json')
+    plan=plan_from_config(cfg);duration=run_duration(duration,plan)
     with np.load(out/'raw/frozen_disturbance.npz',allow_pickle=False) as f:noise={k:f[k] for k in f.files}
     ledger=[];events=[];calls=[];initial={};context={};last_step={}
     observer=LocalGraspCalibratedWrenchEstimator(run.base.XML_PATH)
@@ -257,7 +265,7 @@ def worker(out,method,duration):
                         packet_tick=rt.offset,payload=vars(packet)))
         return result
     def shared_noise(**kw):
-        assert kw['seed']==cfg['white_noise_seed'] and kw['count']==6000
+        assert kw['seed']==cfg['white_noise_seed'] and kw['count']==noise_kwargs(cfg)['count']
         return {k:v.copy() for k,v in noise.items() if k not in ('mount_reference','time','global_index','bounded','unscaled_lowpass')}
     started=time.time()
     with ExitStack() as stack:
@@ -285,6 +293,8 @@ def worker(out,method,duration):
             method=np.array(method),run_id=np.array(out.name),payload_COM_offset_body=np.asarray(context['metadata']['payload_COM_body']))
         idx=z['global_index'].astype(int)
         z['shared_disturbance']=noise['mount_reference'][idx]
+        lo,hi=plan['disturbance_window_ticks']
+        z['disturbance_active']=(idx>=lo)&(idx<hi)
         assert np.array_equal(z['base_disturbance'],z['shared_disturbance'])
         np.savez_compressed(out/f'raw/{method}_raw.npz',**z)
         schema={k:dict(shape=v.shape,dtype=str(v.dtype)) for k,v in z.items()}
@@ -304,6 +314,8 @@ def worker(out,method,duration):
     write(out/f'raw/{method}_communication_events.json',events)
     write(out/f'raw/{method}_control_calls.json',calls)
     status.update(public_method=method,actual_successful_physical_steps=len(ledger),
+        scenario=plan['scenario'],scenario_duration_s=plan['duration_s'],requested_duration_s=duration,
+        partial=duration<plan['duration_s'],
         wall_start_epoch=started,wall_end_epoch=time.time(),recorded_control_calls=len(calls),
         numerical_completed=status['status']=='complete',limit_summary=read(folder/'limit_summary.json'))
     write(out/f'audit/{method}_run_status.json',status)

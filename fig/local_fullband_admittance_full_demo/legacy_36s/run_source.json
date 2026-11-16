@@ -1,0 +1,9 @@
+{
+  "run_name": "legacy_36s",
+  "data_directory": "/tmp/comla_demo_scenario_check/legacy_36s",
+  "generated_from_current_run": true,
+  "completed": true,
+  "physical_steps": 36000,
+  "closed_loop_samples": 27500,
+  "timeseries_sha256": "b7f163ccb4be27d39704da5c4d4f614e2e55af4394f1739068cd33909982473e"
+}

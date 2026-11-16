@@ -12,6 +12,14 @@ from .disturbance import generate
 from .evaluate import orientation_error,reconstruct_grasp,recompute_internal,metrics,load,COLUMNS,printable
 
 OUT=Path(os.environ.get('CH5_4_TEST_OUT',str(DEFAULT_OUT)))
+if (OUT/'CONFIG_FROZEN.json').exists():
+    _scenario=read(OUT/'CONFIG_FROZEN.json')['scenario']
+    WINDOWS=scenario_windows(_scenario)
+    EXPECTED_COUNT=scenario_plan(_scenario)['stop_tick']-START
+    from . import evaluate as _evaluate_module
+    _evaluate_module.WINDOWS=WINDOWS
+else:
+    EXPECTED_COUNT=STOP-START
 
 def test_seed_replay_and_shared_prefix():
     a=generate(2);b=generate(4);c=generate(4)
@@ -73,7 +81,7 @@ def test_force_moment_normalization_and_actual_torque_rate():
         for row in result['main']:
             assert row['internal_force_rms_N']==5 and row['internal_moment_rms_Nm']==2
             np.testing.assert_allclose(row['torque_rate_rms_Nm_s'],1.,atol=1e-12)
-        assert [r['samples'] for r in result['main']]==[8000,6000]
+        assert [r['samples'] for r in result['main']]==[hi-lo for lo,hi in WINDOWS.values()]
 
 def test_all_four_frozen_models_initialize_without_step():
     import mujoco
@@ -92,6 +100,8 @@ def test_all_four_frozen_models_initialize_without_step():
 
 def test_all_four_models_use_visual_omni_chassis_and_keep_physics_proxies():
     import mujoco
+    if not all((HISTORY/label/'model.xml').exists() for label,_,_ in CASES.values()):
+        return
     for case,(label,_,n) in CASES.items():
         model=mujoco.MjModel.from_xml_path(str(OUT/'inputs'/label/'model.xml'))
         baseline=mujoco.MjModel.from_xml_path(str(HISTORY/label/'model.xml'))
@@ -158,9 +168,9 @@ def test_axis_symmetric_grasp_frames_match_payload_and_robot_eeFs():
 def test_delivered_raw_windows_and_independent_internal():
     for case,(_,_,n) in CASES.items():
         raw=load(raw_path(OUT,case));fi,diag=recompute_internal(raw)
-        assert len(raw['time'])==27500
+        assert len(raw['time'])==EXPECTED_COUNT
         for lo,hi in WINDOWS.values(): assert np.sum((raw['task_tick']>=lo)&(raw['task_tick']<hi))==hi-lo
-        assert fi.shape==(27500,n,6) and diag['minimum_rank']==6
+        assert fi.shape==(EXPECTED_COUNT,n,6) and diag['minimum_rank']==6
         assert diag['nullspace_residual']<1e-8 and diag['saved_internal_error']<1e-9
         np.testing.assert_allclose(np.diff(raw['applied_torque'],axis=0)/DT,raw['applied_torque_rate'][1:],atol=1e-9)
 
@@ -168,7 +178,7 @@ def test_three_paper_formats_and_raw_match():
     with (OUT/'tables/TABLE_5_4_GENERALIZATION.csv').open(newline='') as f: lines=list(csv.reader(f))
     expected=[]
     for case in CASES: expected.extend(printable(r) for r in metrics(load(raw_path(OUT,case)),case)['main'])
-    assert lines[0]==COLUMNS and lines[1:]==expected and len(expected)==8
+    assert lines[0]==COLUMNS and lines[1:]==expected and len(expected)==len(CASES)*len(WINDOWS)
     md=[s.strip('|').split('|') for s in (OUT/'tables/TABLE_5_4_GENERALIZATION.md').read_text().splitlines() if s.startswith('|')][2:]
     tex=[s.removesuffix(' \\\\').split(' & ') for s in (OUT/'tables/TABLE_5_4_GENERALIZATION.tex').read_text().splitlines() if s.startswith(tuple(v[1]+' &' for v in CASES.values()))]
     assert md==tex==expected

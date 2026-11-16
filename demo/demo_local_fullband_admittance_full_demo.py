@@ -2,7 +2,8 @@
 """B0 / G2-G5 Primary + A4 linear power-dual local EEF P/D control.
 
 Primary communicates at 100 Hz; each arm runs A4 at 1 kHz. The default full
-run starts from zero; record saves fresh Circle/Disturbance checkpoints.
+run starts from zero. ``EXPERIMENT_SCENARIO`` selects the legacy 36 s task or
+the 25 s task that combines circle tracking with base disturbance.
 """
 from __future__ import annotations
 
@@ -34,7 +35,12 @@ for directory in (ROOT,):
 # A. 仿真时钟、任务阶段与运行模式
 FAST_MODE = True  # B0正式执行路径；记录16张图及本地A4诊断量
 CONTROL_DT = 0.001  # 真实MuJoCo积分与本地控制周期，s；严格每次推进1ms
-SIM_DURATION_S = 36.0  # 完整任务时间轴，s；阶段模式保留原全局时间，只执行指定阶段
+LEGACY_SCENARIO = "legacy_36s"
+CIRCLE_WITH_NOISE_SCENARIO = "circle_with_noise"
+SCENARIOS = (CIRCLE_WITH_NOISE_SCENARIO, LEGACY_SCENARIO)
+EXPERIMENT_SCENARIO = CIRCLE_WITH_NOISE_SCENARIO  # 选择25s复合任务或原36s任务
+FULL_TASK_DURATION_S = 36.0  # 旧任务完整时间轴；新任务从同一轨迹前缀截断到25s
+SIM_DURATION_S = 25.0 if EXPERIMENT_SCENARIO == CIRCLE_WITH_NOISE_SCENARIO else FULL_TASK_DURATION_S
 PREGRASP_DURATION_S = 8.5  # 从零完成hold/align/close后建立grasp weld，s
 ACTIVE_START_TICK = 8500  # Primary/本地导纳在焊接后接管的全局tick
 LOCAL_CONTROL_RATE_HZ = 1000.0  # 每臂本地控制频率，Hz
@@ -43,12 +49,28 @@ COMM_PERIOD_TICKS = 10  # 原100Hz通信间隔，tick
 COMM_SMOOTH_TICKS = 5  # 原Primary跨臂测量包因果平滑长度，tick
 RANDOM_SEED = 20260917  # 原初态与控制器随机数种子
 PHASE_NAMES = ("hold", "align", "close", "weld_hold", "lift", "final_hold", "circle", "compliance_release", "disturbance", "recovery")
-PHASE_DURATIONS_S = (1.0, 6.0, 1.5, 1.0, 5.0, 2.5, 8.0, 1.0, 6.0, 4.0)  # 共36秒
-START_MODE = "full"  # full：从零36s；circle：仅17–25s；disturbance：仅26–32s；record：从零36s并保存两个阶段初态
+PHASE_DURATIONS_S = (1.0, 6.0, 1.5, 1.0, 5.0, 2.5, 8.0, 1.0, 6.0, 4.0)  # 完整旧时间轴共36秒
+START_MODE = "full"  # full：按EXPERIMENT_SCENARIO从零运行；circle/disturbance/record为旧阶段工具
 STAGE_STATE_DIRECTORY = ROOT / "results/local_fullband_admittance_full_demo/stage_start_states"
 STAGE_STATE_SET = "latest"  # latest：最近完整record；也可填写record运行的run-name来固定初态
 # 阶段模式保留MuJoCo、RBF权重/积分、reaching、A4导纳x/v/a及正式Observer缓存。
 # 当前顶部控制参数重新生效，不用保存时的增益覆盖它们；快照/当前参数分别写入当次结果。
+
+
+def _scenario_settings(scenario):
+    if scenario == CIRCLE_WITH_NOISE_SCENARIO:
+        return dict(name=scenario, duration_s=25.0, stop_tick=25000,
+                    disturbance_start_s=17.0, disturbance_end_s=25.0,
+                    evaluation_phases=("circle",))
+    if scenario == LEGACY_SCENARIO:
+        return dict(name=scenario, duration_s=FULL_TASK_DURATION_S,
+                    stop_tick=round(FULL_TASK_DURATION_S / CONTROL_DT),
+                    disturbance_start_s=26.0, disturbance_end_s=32.0,
+                    evaluation_phases=("circle", "disturbance"))
+    raise ValueError(f"未知任务场景：{scenario}；可选 {SCENARIOS}")
+
+
+_DEFAULT_SCENARIO_SETTINGS = _scenario_settings(EXPERIMENT_SCENARIO)
 
 # B. A4线性六维功率对偶导纳；位移/速度经验界只监测，不裁剪
 LF_ENABLED = False  # 不创建LF优化器、不提交LF target、不增加LF直接力矩
@@ -59,17 +81,18 @@ ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER = 1.0  # A4功率对偶输入，g_F=1
 HF_INPUT_SIGN = -1.0  # 原Physical Contact Residual到导纳驱动力的符号
 HF_RHO = 0.60  # 原非线性恢复阈值；不是R75消融版本
 HF_DISPLACEMENT_M_RAD = (4e-4, 4e-4, 4e-4, 2e-3, 2e-3, 2e-3)  # 历史位移经验值，仅监测，不参与A4积分或执行裁剪
-HF_VELOCITY_M_S_RAD_S = (0.00502654824574367, 0.00502654824574367, 0.00502654824574367, 0.025132741228718346, 0.025132741228718346, 0.025132741228718346)  # 历史速度经验值，仅监测
+# 监测界按两位有效数字记录；不参与A4积分、裁剪或控制决策。
+HF_VELOCITY_M_S_RAD_S = (0.0050, 0.0050, 0.0050, 0.025, 0.025, 0.025)  # 历史速度经验值，仅监测
 HF_WRENCH_SCALE = (0.8552789194578617, 0.22215505787083498, 0.070353471219154, 0.042639166479500945, 0.1021145914120186, 0.0669240316753308)  # 冻结六轴wrench标度
 # HF_M = (27.080585144940695, 7.034066692376577, 2.2275928053974465, 0.270015676076608, 0.646648204313714, 0.42380138146636387)  # 原虚拟质量/转动惯量
 # HF_D = (6806.0933877006855, 1767.8537796504727, 559.8551354100877, 67.86234114530824, 162.52041985031963, 106.51290452767473)  # 原六轴阻尼
 HF_NONLINEAR_STIFFNESS_ENABLED = False  # True：原非线性恢复力；False：纯线性恢复力=HF_LINEAR_K*x
-# HF_LINEAR_K = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)  # 线性模式六轴刚度，前三轴N/m、后三轴Nm/rad；初值等于原k0，可独立修改
-HF_M = (27.080585144940695, 7.034066692376577, 2.2275928053974465, 0.270015676076608, 0.646648204313714, 0.42380138146636387)
-HF_D = (893.2997571357148, 232.0308085791245, 73.48098652257399, 8.906932275321704, 21.330805105354447, 13.979818719257313)
-HF_LINEAR_K = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)
-HF_K0 = (26727.466233058178, 6942.345558463592, 2198.545975598563, 266.49479049688085, 638.2161963251161, 418.2751979708175)  # 非线性模式的基础线性刚度
-HF_KE = (240547.1960975236, 62481.11002617233, 19786.91378038707, 2398.4531144719276, 5743.9457669260455, 3764.476781737357)  # 非线性模式的额外恢复系数；当前数值为9*k0，不自动联动
+# 六轴值按 [x,y,z,Rx,Ry,Rz]；活动导纳参数采用两位有效数字，优先落在0/5。
+HF_M = (27.0, 7.0, 2.2, 0.27, 0.65, 0.42)
+HF_D = (900.0, 230.0, 75.0, 9.0, 21.0, 14.0)
+HF_LINEAR_K = (21000.0, 5500.0, 1800.0, 210.0, 510.0, 340.0)
+HF_K0 = (27000.0, 6900.0, 2200.0, 270.0, 640.0, 420.0)  # 仅非线性兼容模式；正式A4保持线性模式
+HF_KE = (240000.0, 62000.0, 20000.0, 2400.0, 5700.0, 3800.0)  # 非线性模式兼容参数；正式B0不启用
 # 导纳方程：HF_M*xdd + HF_D*xd + HF_LINEAR_K*x = -J_xi.T @ residual。
 # 非线性参数仅为历史导入兼容保留，正式B0禁止开启非线性恢复势。
 # 线性模式：有效k0=HF_LINEAR_K、ke=0；切换不重算M/D，也不改变位移/速度上限。
@@ -81,8 +104,8 @@ REF1_POSITION_GAIN_MULTIPLIER = 1.8
 REF1_VELOCITY_GAIN_MULTIPLIER = 1.8
 CONTROL_VARIANT = "A4_LINEAR_POWER_DUAL_G1_LOCAL_EEF_PD_1KHZ_G2G5"
 REFERENCE_CONSTRAINT_POLICY = "MONITOR_ONLY"
-LOCAL_EEF_KP = (444.1321980490211,) * 6
-LOCAL_EEF_KD = (56.548667764616276,) * 6
+LOCAL_EEF_KP = (440.0,) * 6
+LOCAL_EEF_KD = (70.0,) * 6
 
 # C1. 旧R1配置仅为历史导入兼容保留；B0不创建资格/恢复节点
 R1_ENABLED = False  # False：旁路资格/同步接管/恢复，HF从接管首步直接gamma=1；不关闭HF
@@ -113,13 +136,13 @@ TASK_ROTATION_TOLERANCE_RAD = float(np.deg2rad(2.0))  # 原任务评价容差，
 # D. Primary Common PD、物体惯量NTSMC与原RBF执行
 # G1已在正式Primary中生效：self加速度用“抓取点世界位置-COM”传递；名义O→EEF参考独立生成。
 PRIMARY_KP = (8.0, 2000.0, 2000.0, 4.0, 4.0, 4.0)  # 原Common位置/姿态增益
-PRIMARY_KD = (5.0, 29.0, 29.0, 2.0, 2.0, 2.0)  # 原Common线速度/角速度增益
+PRIMARY_KD = (5.0, 30.0, 30.0, 2.0, 2.0, 2.0)  # 原Common线速度/角速度增益
 NTSMC_ALPHA = 0.6  # 原terminal幂指数
 NTSMC_EPSILON = 0.05  # 原terminal正则化常数
 NTSMC_ERROR_SCALE = (0.01, 0.01, 0.01, 0.1, 0.1, 0.1)
-NTSMC_LAMBDA_1 = (1.36, 58.62068965517242, 58.62068965517242, 1.7, 1.7, 1.7)
-NTSMC_LAMBDA_2 = (0.07241011603854196, 3.121125691316464, 3.121125691316464, 0.09051264504817744, 0.09051264504817744, 0.09051264504817744)
-NTSMC_KR = (5.0, 29.0, 29.0, 2.0, 2.0, 2.0)
+NTSMC_LAMBDA_1 = (1.4, 60.0, 60.0, 1.7, 1.7, 1.7)
+NTSMC_LAMBDA_2 = (0.07, 3.1, 3.1, 0.09, 0.09, 0.09)
+NTSMC_KR = (5.0, 30.0, 30.0, 2.0, 2.0, 2.0)
 NTSMC_KS = (0.005, 0.15, 0.15, 0.0025, 0.0025, 0.0025)
 NTSMC_PHI = (0.02, 0.05, 0.05, 0.06, 0.06, 0.06)
 SELF_REACH_CUTOFF_HZ = 3.0  # 原Primary self-inertia reaching路径低通，不是导纳输入滤波
@@ -136,8 +159,8 @@ CIRCLE_PERIOD_S = 2.0  # 圆周期，s
 LIFT_HEIGHT_M = 0.10  # 抬升高度，m
 DISTURBANCE_MODE = "white_noise"  # white_noise：独立六维低通白噪声；sine：原正弦；burst：仅原短脉冲；none：无扰动
 DISTURBANCE_FREQUENCY_HZ = 1.0  # 仅sine模式：mount正弦扰动频率，Hz
-DISTURBANCE_START_S = 26.0  # 扰动开始，s
-DISTURBANCE_END_S = 32.0  # 扰动结束，s
+DISTURBANCE_START_S = _DEFAULT_SCENARIO_SETTINGS["disturbance_start_s"]  # 随场景选择，s
+DISTURBANCE_END_S = _DEFAULT_SCENARIO_SETTINGS["disturbance_end_s"]  # 随场景选择，s
 DISTURBANCE_AMPLITUDE = (0.012, 0.008, 0.010, 0.04, 0.04, 0.05)  # 仅sine模式：六轴参考幅值，m/rad
 WHITE_NOISE_SEED = 20261025  # 两台底座派生独立随机数流；六轴各自采样，固定种子便于比较参数
 WHITE_NOISE_CUTOFF_HZ = 10.0  # 扰动超参数：因果二阶Butterworth低通截止频率，Hz
@@ -161,7 +184,7 @@ PREGRASP_DAMPING_RATIO = 0.32  # 原非夹爪关节阻尼比
 PREGRASP_GRIPPER_CLOSED = -0.4  # 原闭爪目标，rad
 PREGRASP_GRIPPER_KP = 18.0  # 原夹爪位置增益
 PREGRASP_GRIPPER_KD = 0.9  # 原夹爪阻尼
-PREGRASP_IK_TCP_M = 0.3612  # 原RM65 TCP长度，m
+PREGRASP_IK_TCP_M = 0.3612  # 原RM65 TCP长度，m；几何标定值，不作增益舍入
 PREGRASP_ARM_QPOS_DEG = (0.0, -40.0, -120.0, 0.0, 70.0, 0.0)
 PREGRASP_BASE_QPOS = ((-1.0, 0.0, 0.0), (1.0, 0.0, np.pi))
 MOUNT_STIFFNESS = (50000.0, 50000.0, 70000.0, 5000.0, 5000.0, 4000.0)  # 原MJCF被动刚度，禁止改模型
@@ -175,7 +198,7 @@ COMMON_SOFT_WELL = (0.0004747360246577246, 0.0002730348294760557, 0.000431188344
 COMMON_HARD_WELL = (0.0009216107337679949, 0.000823913997424283, 0.0020525340632215894, 0.027211633775407574, 0.002269230160504479, 0.0037805744883252393)
 INTERNAL_SOFT_WELL = (6.295956737642162, 1.6843413992661496, 0.21503975246811868, 0.2987013615214263, 0.7296415995702394, 1.386967924328001)
 INTERNAL_HARD_WELL = (9.303907752266765, 3.0064845594039453, 2.276106806929663, 0.47324671300075527, 1.9983375453518304, 2.1712766692261076)
-EVALUATION_PHASES = ("circle", "disturbance")  # 结束后分别评价：位置/姿态RMS及每臂Internal Force/Moment RMS
+EVALUATION_PHASES = _DEFAULT_SCENARIO_SETTINGS["evaluation_phases"]  # 当前任务实际统计的阶段
 TAKEOVER_EVALUATION_PHASE = "weld_hold"  # 抓持接管8.5–9.5s单独给峰值，不混入正式阶段RMS
 
 # H. 显示、数据和图片；每次运行自动新建时间标记子目录
@@ -328,13 +351,14 @@ def _ref1_settings():
         dt=CONTROL_DT, communication_ticks=COMM_PERIOD_TICKS)
 
 
-def _validate_disturbance():
+def _validate_disturbance(scenario=None):
+    scenario = EXPERIMENT_SCENARIO if scenario is None else scenario
+    scenario_config = _scenario_settings(scenario)
     if DISTURBANCE_MODE not in ("white_noise", "sine", "burst", "none"):
         raise ValueError("DISTURBANCE_MODE必须为white_noise/sine/burst/none")
-    lo, hi = _phase_window("disturbance")
-    if not (np.isfinite([DISTURBANCE_START_S, DISTURBANCE_END_S]).all() and
-            lo * CONTROL_DT <= DISTURBANCE_START_S < DISTURBANCE_END_S <= hi * CONTROL_DT):
-        raise ValueError("扰动时间窗口必须位于disturbance阶段内")
+    start, end = scenario_config["disturbance_start_s"], scenario_config["disturbance_end_s"]
+    if not (np.isfinite([start, end]).all() and 0 <= start < end <= scenario_config["duration_s"]):
+        raise ValueError("扰动时间窗口必须位于所选任务时间轴内")
     if DISTURBANCE_MODE == "sine":
         amplitude = np.asarray(DISTURBANCE_AMPLITUDE)
         if (amplitude.shape != (6,) or not np.isfinite(amplitude).all() or np.any(amplitude < 0) or
@@ -342,24 +366,28 @@ def _validate_disturbance():
             raise ValueError("正弦扰动幅值/频率无效")
 
 
-def _configure():
+def _configure(scenario=None):
     """仅在本进程同步顶部参数；不改任何生产源文件或历史实验。"""
+    scenario = EXPERIMENT_SCENARIO if scenario is None else scenario
+    scenario_config = _scenario_settings(scenario)
     if PRIMARY_VIRTUAL_REFERENCE_KAPPA != 2.0 or R1_ENABLED or R1_C2_CHECKS_ENABLED:
         raise ValueError("正式入口固定 kappa=2 s^-1、R1=OFF、C2=OFF")
-    if (SIM_DURATION_S != 36.0 or CONTROL_DT != .001 or ACTIVE_START_TICK != 8500 or
+    if (scenario_config["duration_s"] not in (25.0, FULL_TASK_DURATION_S) or
+            CONTROL_DT != .001 or ACTIVE_START_TICK != 8500 or
             LF_ENABLED or not LOCAL_ADMITTANCE_ENABLED or LOCAL_HIGHPASS_ENABLED or
             ADMITTANCE_INPUT_MODE != "FULL"):
-        raise ValueError("本demo固定为36秒、1ms、无协同LF的全频带导纳研究基线")
+        raise ValueError("本demo固定为25/36秒、1ms、无协同LF的全频带导纳研究基线")
     if REF1_ENABLED or HF_NONLINEAR_STIFFNESS_ENABLED or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER != 1.:
         raise ValueError("B0固定线性功率对偶导纳、g_F=1、无REF1")
     if HF_RHO != RHO:
         raise ValueError("非线性恢复阈值rho必须与冻结实现一致")
     _r1_settings()
     _ref1_settings()
-    _validate_disturbance()
+    _validate_disturbance(scenario)
     if not np.isfinite(ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER) or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER <= 0:
         raise ValueError("导纳力反馈倍率必须为有限正数")
-    if not np.isclose(sum(PHASE_DURATIONS_S), SIM_DURATION_S) or not np.isclose(sum(PHASE_DURATIONS_S[:3]), PREGRASP_DURATION_S):
+    if (not np.isclose(sum(PHASE_DURATIONS_S), FULL_TASK_DURATION_S) or
+            not np.isclose(sum(PHASE_DURATIONS_S[:3]), PREGRASP_DURATION_S)):
         raise ValueError("任务阶段时长不匹配")
     if CONTROL_DT * LOCAL_CONTROL_RATE_HZ != 1 or COMM_PERIOD_TICKS * CONTROL_DT * COMM_RATE_HZ != 1:
         raise ValueError("控制/通信时钟不匹配")
@@ -371,14 +399,18 @@ def _configure():
                             "KD_X", "KD_Y", "KD_Z", "KD_RX", "KD_RY", "KD_RZ"),
                            (*PRIMARY_KP, *PRIMARY_KD)):
         setattr(frozen, name, value)
-    for name, value in dict(CONTROL_DT=CONTROL_DT, SIM_DURATION=SIM_DURATION_S,
+    # The frozen generator always builds the canonical 36 s schedule; the
+    # selected scenario is truncated after generation by _build_schedule.
+    for name, value in dict(CONTROL_DT=CONTROL_DT, SIM_DURATION=FULL_TASK_DURATION_S,
             ACTIVE_START_INDEX=ACTIVE_START_TICK, TAKEOVER_INDEX=ACTIVE_START_TICK,
             RANDOM_SEED=RANDOM_SEED, PHASE_NAMES=PHASE_NAMES, PHASE_DURATIONS_S=PHASE_DURATIONS_S,
             COMM_RATE_HZ=COMM_RATE_HZ, COMM_DT=1 / COMM_RATE_HZ, COMM_PERIOD_TICKS=COMM_PERIOD_TICKS,
             COMM_SMOOTH_TICKS=COMM_SMOOTH_TICKS, COMM_SMOOTH_TIME=CONTROL_DT * COMM_SMOOTH_TICKS,
             CIRCLE_RADIUS_M=CIRCLE_RADIUS_M, CIRCLE_PERIOD_S=CIRCLE_PERIOD_S, LIFT_HEIGHT_M=LIFT_HEIGHT_M,
-            DISTURBANCE_FREQUENCY_HZ=DISTURBANCE_FREQUENCY_HZ, DISTURBANCE_START_TIME_S=DISTURBANCE_START_S,
-            DISTURBANCE_END_TIME_S=DISTURBANCE_END_S, DISTURBANCE_DURATION_S=DISTURBANCE_END_S - DISTURBANCE_START_S,
+            DISTURBANCE_FREQUENCY_HZ=DISTURBANCE_FREQUENCY_HZ,
+            DISTURBANCE_START_TIME_S=scenario_config["disturbance_start_s"],
+            DISTURBANCE_END_TIME_S=scenario_config["disturbance_end_s"],
+            DISTURBANCE_DURATION_S=scenario_config["disturbance_end_s"] - scenario_config["disturbance_start_s"],
             DISTURBANCE_AMPLITUDE=DISTURBANCE_AMPLITUDE, MOUNT_STIFFNESS_N_M=MOUNT_STIFFNESS,
             PREGRASP_KP=PREGRASP_KP, PREGRASP_DAMPING_RATIO=PREGRASP_DAMPING_RATIO,
             GRIPPER_CLOSED=PREGRASP_GRIPPER_CLOSED, GRIPPER_TORQUE_KP=PREGRASP_GRIPPER_KP,
@@ -398,14 +430,23 @@ def _configure():
     return _hf_parameters(), calibration, rbf, well
 
 
-def _build_schedule(anchor_pose):
-    """由本次预抓取的anchor重新计算名义轨迹及物理扰动，绝不读历史时序。"""
-    _validate_disturbance()
-    schedule = frozen._build_task_schedule(anchor_pose, TRAJECTORY_TYPE)
+def _build_schedule(anchor_pose, scenario=LEGACY_SCENARIO):
+    """由本次anchor生成所选任务；默认旧场景以兼容历史调用方。"""
+    scenario_config = _scenario_settings(scenario)
+    _validate_disturbance(scenario)
+    previous_duration = frozen.SIM_DURATION
+    frozen.SIM_DURATION = FULL_TASK_DURATION_S
+    try:
+        schedule = frozen._build_task_schedule(anchor_pose, TRAJECTORY_TYPE)
+    finally:
+        frozen.SIM_DURATION = previous_duration
+    if scenario == CIRCLE_WITH_NOISE_SCENARIO:
+        schedule = {key: value[:scenario_config["stop_tick"]].copy() for key, value in schedule.items()}
     # 清空冻结生成器的正弦，随后只填一种模式，避免旧正弦/burst与新白噪声混合。
     reference = schedule["mount_reference"]
     reference.fill(0.)
-    lo, hi = (round(t / CONTROL_DT) for t in (DISTURBANCE_START_S, DISTURBANCE_END_S))
+    lo, hi = (round(t / CONTROL_DT) for t in
+              (scenario_config["disturbance_start_s"], scenario_config["disturbance_end_s"]))
     details = {}
     if DISTURBANCE_MODE == "white_noise":
         details = filtered_white_noise(seed=WHITE_NOISE_SEED, dt=CONTROL_DT, count=hi-lo,
@@ -556,13 +597,19 @@ def main():
     parser.add_argument("--out", type=Path, default=OUTPUT_DIRECTORY, help="当次数据目录的父目录")
     parser.add_argument("--fig-dir", type=Path, default=FIG_DIRECTORY, help="当次图片目录的父目录")
     parser.add_argument("--run-name", default=None, help="可选运行名称；默认时间标记，拒绝覆盖已存在的运行")
+    parser.add_argument("--scenario", choices=SCENARIOS, default=EXPERIMENT_SCENARIO,
+                        help="任务场景：circle_with_noise为17–25s圆轨迹与基座白噪声同时执行；legacy_36s为原36s任务")
     parser.add_argument("--start-mode", choices=("full", "circle", "disturbance", "record"), default=START_MODE,
                         help="覆盖顶部START_MODE：完整运行、单阶段或完整运行并记录初态")
     parser.add_argument("--state-dir", type=Path, default=STAGE_STATE_DIRECTORY, help="阶段初态集合的父目录")
     parser.add_argument("--state-set", default=STAGE_STATE_SET, help="latest或指定record运行名称")
     args = parser.parse_args()
+    scenario = args.scenario
+    scenario_config = _scenario_settings(scenario)
     if args.start_mode not in ("full", "circle", "disturbance", "record"):
         parser.error("START_MODE必须为full/circle/disturbance/record")
+    if scenario == CIRCLE_WITH_NOISE_SCENARIO and args.start_mode in ("disturbance", "record"):
+        parser.error("circle_with_noise只有一个17–25s复合阶段；请使用--start-mode full或circle")
     if args.start_mode != "full" and not args.fast_mode:
         parser.error("阶段初态记录/加载需要--fast-mode")
     if not args.fast_mode and (REF1_ENABLED or ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER != 1.):
@@ -578,10 +625,12 @@ def main():
         parser.error("数据与图片目录必须彼此独立")
     viewer = True if args.viewer else False if args.headless else ENABLE_LIVE_VIEWER
     stage_only = args.start_mode in ("circle", "disturbance")
-    run_begin, run_end = _phase_window(args.start_mode) if stage_only else (0, round(SIM_DURATION_S / CONTROL_DT))
+    run_begin, run_end = (_phase_window(args.start_mode) if stage_only else
+                          (0, scenario_config["stop_tick"]))
     control_begin = max(ACTIVE_START_TICK, run_begin)
     description = (f"{args.start_mode}阶段 {run_begin * CONTROL_DT:g}–{run_end * CONTROL_DT:g}秒"
-                   if stage_only else "完整36秒")
+                   if stage_only else
+                   ("circle+基座扰动复合任务 25秒" if scenario == CIRCLE_WITH_NOISE_SCENARIO else "完整36秒"))
     loaded_state, checkpoint_source = None, None
     if stage_only:
         try:
@@ -590,10 +639,15 @@ def main():
             parser.error(str(exc))
     output.mkdir(parents=True)
     fig_dir.mkdir(parents=True)
-    params, calibration, rbf, well = _configure()
+    params, calibration, rbf, well = _configure(scenario)
     run_parameters = {key: value for key, value in globals().copy().items()
         if key.isupper() and key != "FAST_MODE" and isinstance(value, (str, int, float, bool, tuple, Path))}
-    run_parameters.update(FAST_MODE=args.fast_mode, START_MODE=args.start_mode,
+    run_parameters.update(EXPERIMENT_SCENARIO=scenario, SIM_DURATION_S=scenario_config["duration_s"],
+                          TASK_DURATION_S=scenario_config["duration_s"], TASK_STOP_TICK=scenario_config["stop_tick"],
+                          DISTURBANCE_START_S=scenario_config["disturbance_start_s"],
+                          DISTURBANCE_END_S=scenario_config["disturbance_end_s"],
+                          EVALUATION_PHASES=scenario_config["evaluation_phases"],
+                          FAST_MODE=args.fast_mode, START_MODE=args.start_mode,
                           STAGE_STATE_DIRECTORY=args.state_dir.resolve(), STAGE_STATE_SET=args.state_set)
     _write_json(output / "run_parameters.json", run_parameters)
     if checkpoint_source is not None:
@@ -685,7 +739,7 @@ def main():
         row["tau_applied"] = env.data.ctrl[np.concatenate(env.arm_actuator_ids)].copy()
         pre_rows.append(row)
         if index % 1000 == 999:
-            print(f"预抓取：{environment['steps'] * CONTROL_DT:.1f}/{SIM_DURATION_S:.1f}s", flush=True)
+            print(f"预抓取：{environment['steps'] * CONTROL_DT:.1f}/{scenario_config['duration_s']:.1f}s", flush=True)
 
     try:
         with _live_only_guard(output):
@@ -710,7 +764,7 @@ def main():
                 if environment["steps"] != ACTIVE_START_TICK:
                     raise RuntimeError("预抓取不是从零实际积分8500步")
                 anchor_pose, previous_tau = initial["anchor_pose"], initial["previous_tau"]
-            schedule, disturbance = _build_schedule(anchor_pose)
+            schedule, disturbance = _build_schedule(anchor_pose, scenario=scenario)
             np.savez_compressed(output / "generated_task_schedule.npz", **schedule)
             np.savez_compressed(output / "generated_base_disturbance.npz", **{
                 key: value for key, value in disturbance.items() if not isinstance(value, dict)})
@@ -807,8 +861,10 @@ def main():
         try:
             # 只读取本次内存时序，物理积分结束后计算；快速/审计模式统一口径。
             phase_evaluation = calculate_phase_metrics(arrays, schedule, PHASE_NAMES, CONTROL_DT,
-                phases=(args.start_mode,) if stage_only else EVALUATION_PHASES, takeover_phase=TAKEOVER_EVALUATION_PHASE)
-            phase_evaluation.update(run_mode=args.start_mode, run_description=description,
+                phases=(args.start_mode,) if stage_only else scenario_config["evaluation_phases"],
+                takeover_phase=TAKEOVER_EVALUATION_PHASE)
+            phase_evaluation.update(scenario=scenario, scenario_duration_s=scenario_config["duration_s"],
+                                    run_mode=args.start_mode, run_description=description,
                                     run_interval_s=[run_begin * CONTROL_DT, run_end * CONTROL_DT])
             _write_json(output / "phase_metrics.json", phase_evaluation)
             phase_evaluation_text = write_phase_metrics_markdown(phase_evaluation, fig_dir, run_name, completed)
@@ -816,7 +872,8 @@ def main():
             evaluation_error = repr(exc)
             _write_json(output / "phase_metrics_failure.json", dict(error=evaluation_error, traceback=traceback.format_exc()))
         unchanged = all(_sha(ROOT / path) == digest for path, digest in sources.items())
-        audit = dict(demo=CONTROL_VARIANT, run_name=run_name,
+        audit = dict(demo=CONTROL_VARIANT, run_name=run_name, scenario=scenario,
+            scenario_duration_s=scenario_config["duration_s"],
             execution_mode="FAST" if args.fast_mode else "AUDIT",
             start_mode=args.start_mode, run_description=description,
             planned_interval_s=[run_begin * CONTROL_DT, run_end * CONTROL_DT],

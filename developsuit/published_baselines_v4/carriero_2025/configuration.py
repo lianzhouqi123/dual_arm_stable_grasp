@@ -5,7 +5,13 @@ from developsuit.published_baselines_v2.common import ROOT,write_json,sha
 OUT=ROOT/'results/p7_c4_carriero_chen_targeted_recovery_v1/carriero'
 OLD=ROOT/'results/p7_c3_carriero_chen_qualification_v1/carriero'
 # The exact original C1 upper parameters, including rotation/measurement choices.
-C1=json.loads((OLD/'PARAMETERS_FROZEN_BEFORE_PHYSICS.json').read_text())['candidates'][0]
+# Source-level freeze: importing the controller never reads prior results.
+C1=dict(name='C1', k0=200.,
+    KD=[600.,700.,1000.,29.04,33.88,48.4],
+    KP=[1700.,1500.,1500.,82.28,72.6,72.6],
+    tracking_rad_s=20., mass_kg=.25, com_object_m=[.02,0.,.008],
+    communication_period_s=.01, communication_delay_s=.001,
+    local_period_s=.001, gravity_measurement_compensation=True)
 SERVO=dict(kv_per_s=40.,ki_per_s2=400.,nominal_natural_rate_per_s=20.,
     damping_ratio=1.,dt_s=.001,integral_initial_torque_Nm=[0.]*6,
     velocity_clipping=False,torque_clipping=False,reference_acceleration_used=False,

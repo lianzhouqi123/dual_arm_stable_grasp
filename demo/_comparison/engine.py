@@ -199,7 +199,7 @@ def run_baseline(method, out, run, end_tick):
                 save_raw(out, method, arrays, schedule)
             if environment['pre_rows']:
                 np.savez_compressed(folder / 'pregrasp_timeseries.npz', **common.pack(environment['pre_rows']))
-            status = dict(method=method, status='failure' if failure else 'complete' if end_tick == 36000 else 'partial',
+            status = dict(method=method, status='failure' if failure else 'complete' if end_tick == getattr(run,'TASK_PLAN',{'stop_tick':36000})['stop_tick'] else 'partial',
                 physical_steps=environment['steps'], pregrasp_steps=len(environment['pre_rows']),
                 closed_loop_samples=len(rows), final_global_index=environment['global_index'],
                 from_zero=True, reused_historical_data=False, failure=failure,
@@ -215,6 +215,11 @@ def run_baseline(method, out, run, end_tick):
 def configure_runtime(run, configuration):
     """Comparison process only; the saved configuration is the source of truth."""
     base, legacy = run.base, run.legacy
+    from demo._shared.experiment_scenarios import LEGACY, plan_from_config, noisy_circle_schedule
+    run.TASK_PLAN=plan_from_config(configuration)
+    if run.TASK_PLAN['scenario']!=LEGACY:
+        base._build_schedule=lambda anchor: noisy_circle_schedule(base,anchor,configuration)
+        legacy.VALID_PHASES=('circle',)
     run.SEED = legacy.SEED = configuration['initialization_seed']
     legacy.WHITE_NOISE_CUTOFF_HZ = configuration['white_noise_cutoff_hz']
     original_seed = legacy._set_seed
@@ -288,7 +293,7 @@ def run_b0(out, run, end_tick):
             if env is not None:
                 save_state(folder/'terminal_native.pkl.gz', env.data)
                 env.close()
-            status = dict(method='B0',status='failure' if failure else 'complete' if end_tick==36000 else 'partial',
+            status = dict(method='B0',status='failure' if failure else 'complete' if end_tick==getattr(run,'TASK_PLAN',{'stop_tick':36000})['stop_tick'] else 'partial',
                 physical_steps=environment['steps'],pregrasp_steps=len(environment['pre_rows']),
                 closed_loop_samples=len(rows),final_global_index=environment['global_index'],
                 from_zero=True,reused_historical_data=False,failure=failure,

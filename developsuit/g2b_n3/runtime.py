@@ -42,7 +42,7 @@ class ArmBackends:
 
 
 class Runtime:
-    def __init__(self,model,data,xml,calibration,*,projection='com',tick=0,previous=None,primary_config=None,entries=None):
+    def __init__(self,model,data,xml,calibration,*,projection='com',tick=0,previous=None,primary_config=None,entries=None,secondary_enabled=True):
         self.model,self.data,self.n=model,data,len(calibration['grasps'])
         self.entries=registry(model,count=self.n) if entries is None else copy.deepcopy(entries)
         self.calibration=calibration;self.tick=tick;self.projection=projection;self.bias=ArmBackends(xml,model,self.entries)
@@ -51,9 +51,11 @@ class Runtime:
         self.controller=Primary(copy.deepcopy(source.config),copy.deepcopy(source.v3),self.n)
         self.estimator=ObjectEstimator(calibration['mass'],calibration['com'],calibration['grasps'])
         self.acquisition=NArmAcquisition(model,self.entries);self.observer=NArmWrenchEstimator(model,self.entries)
-        cfg=frozen_config();settings=RelativeReferenceSettings(natural_hz=cfg['ref_hz'],position_gain_multiplier=cfg['kP'],velocity_gain_multiplier=cfg['kD'])
-        self.ref=[CoordinatedReference(calibration['grasps'],calibration['com'],settings,projection) for _ in range(self.n)]
-        self.hf_nodes=[FastLifecycleRecovery(FastFullBandCore(copy.deepcopy(hf_parameters()),force_feedback_gain_multiplier=cfg['gF']),i) for i in range(self.n)]
+        self.ref=[];self.hf_nodes=[]
+        if secondary_enabled:
+            cfg=frozen_config();settings=RelativeReferenceSettings(natural_hz=cfg['ref_hz'],position_gain_multiplier=cfg['kP'],velocity_gain_multiplier=cfg['kD'])
+            self.ref=[CoordinatedReference(calibration['grasps'],calibration['com'],settings,projection) for _ in range(self.n)]
+            self.hf_nodes=[FastLifecycleRecovery(FastFullBandCore(copy.deepcopy(hf_parameters()),force_feedback_gain_multiplier=cfg['gF']),i) for i in range(self.n)]
         rbf=json.loads(demo.RBF_CONFIG_PATH.read_text());rbf['virtual_reference_kappa']=2.
         prototypes=f._phase_b_controllers(rbf)
         # Third arm gets a new zero-state object with an unchanged static arm1

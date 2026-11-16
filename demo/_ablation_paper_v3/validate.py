@@ -14,7 +14,7 @@ def validate(out):
  hashes=read(out/'configs/source_hashes.json')
  def new_pipeline(p):return (p.startswith('demo/_ablation_paper_v3/') or
   p.startswith('developsuit/ch5_4_generalization/') or
-  p in ('demo/run_ablation_b0_b3_paper_v3.py','demo/postprocess_ablation_b0_b3_paper_v3.py','demo/plot_ablation_b0_b3_paper_v3.py','tests/demo/test_ablation_b0_b3_paper_v3.py'))
+  p in ('demo/run_ablation_b0_b3_paper_v3.py','demo/ablation/report.py','demo/ablation/plot.py','tests/demo/test_ablation_b0_b3_paper_v3.py'))
  workspace_changes=[p for p,s in hashes['existing_sources'].items()
                     if not new_pipeline(p) and
                     (not (ROOT/p).is_file() or
@@ -115,24 +115,38 @@ def validate(out):
  for row in bars['bars']:
   key='internal_force_rms_N' if row['component']=='Force' else 'internal_moment_rms_Nm'
   heights=[next(r[key] for r in recomputed if r['phase']==row['phase'] and r['method']==g) for g in GROUPS]
-  check(row['phase']+'_'+row['component']+'_bar_heights',np.array_equal(row['heights'],heights) and row['zero_baseline']==0)
- for phase in WINDOWS:
-  curves=load(out/'figures_data'/f'{phase.lower()}_position_timeseries.npz')
-  for g in GROUPS:
-   z=load(out/'raw'/g/'closed_loop.npz');lo,hi=WINDOWS[phase];mask=(z['global_index']>=lo)&(z['global_index']<hi)
-   rawcurve=1000*np.linalg.norm(z['object_pose'][mask,:3]-z['desired_pose'][mask,:3],axis=1)
-   check(g+'_'+phase+'_unsmoothed_exact_curve_and_peak',np.array_equal(rawcurve,curves[g+'_position_error_mm']) and np.array_equal(curves[g+'_global_index'],z['global_index'][mask]) and np.array_equal(curves[g+'_time'],z['time'][mask]) and float(rawcurve.max())==next(r['position_peak_mm'] for r in recomputed if r['phase']==phase and r['method']==g))
-   del z
+  check(row['phase']+'_'+row['component']+'_bar_heights',
+        np.array_equal(row['heights'],heights) and
+        row['methods']==list(GROUPS) and
+        row['source_methods']==list(GROUPS) and
+        np.allclose(row['y_limits'], (2.5, 4.0) if row['component']=='Force' else (.8, 1.2)))
+ curves=load(out/'figures_data/circle_position_timeseries.npz')
+ curve_manifest={r['source_method']:r for r in bars['curves']}
+ for g in GROUPS:
+  z=load(out/'raw'/g/'closed_loop.npz');lo,hi=WINDOWS['Circle'];mask=(z['global_index']>=lo)&(z['global_index']<hi)
+  rawcurve=1000*np.linalg.norm(z['object_pose'][mask,:3]-z['desired_pose'][mask,:3],axis=1)
+  display_mask=(curves[g+'_global_index']>=17000)&(curves[g+'_global_index']<21000)
+  expected_time=(curves[g+'_global_index'][display_mask]-17000)*.001
+  manifest=curve_manifest[g]
+  check(g+'_Circle_unsmoothed_exact_curve_and_peak',
+        np.array_equal(rawcurve,curves[g+'_position_error_mm']) and
+        np.array_equal(curves[g+'_global_index'],z['global_index'][mask]) and
+        np.array_equal(curves[g+'_time'],z['time'][mask]) and
+        np.array_equal(expected_time, np.arange(4000)*.001) and
+        manifest['method']==g and
+        manifest['samples']==4000 and
+        np.isclose(manifest['peak_mm'],float(rawcurve[display_mask].max())))
+  del z
  for name in ('fig_ablation_internal','fig_ablation_position_tracking'):
   with Image.open(out/(name+'.png')) as im:
-   check(name+'_PNG300dpi',im.width>2000 and im.info.get('dpi',(0,0))[0]>=299);im.verify()
+   check(name+'_PNG1200dpi_70mm',3250<=im.width<=3360 and im.info.get('dpi',(0,0))[0]>=1199);im.verify()
   check(name+'_PDF_readable',(out/(name+'.pdf')).read_bytes().startswith(b'%PDF-'))
  tests=out/'audit/TEST_RESULTS.json';check('automatic_tests_pass',tests.exists() and read(tests)['exit_code']==0)
  required=['ablation_phase_metrics.csv','ablation_phase_metrics.md','ablation_per_arm_internal.csv','ablation_relative_changes.csv','ablation_factorial_interactions.csv','ablation_execution_cost.csv','ablation_phase_safety.csv','ABLATION_RESULT_SUMMARY_ZH.md','REPRODUCE.md']
  check('required_deliverables_readable',all((out/name).exists() and (out/name).stat().st_size>0 for name in required))
  result=dict(experiment=EXPERIMENT,passed=all(checks.values()),passed_checks=sum(checks.values()),total_checks=len(checks),checks=checks,details=details,failed_checks=[k for k,v in checks.items() if not v],physical_steps_during_postprocessing=0)
  write(out/'audit/DATA_INTEGRITY.json',result)
- pipeline=[ROOT/'demo'/name for name in ('run_ablation_b0_b3_paper_v3.py','postprocess_ablation_b0_b3_paper_v3.py','plot_ablation_b0_b3_paper_v3.py')]+[ROOT/'tests/demo/test_ablation_b0_b3_paper_v3.py']+list((ROOT/'demo/_ablation_paper_v3').glob('*.py'))
+ pipeline=[ROOT/name for name in ('demo/run_ablation_b0_b3_paper_v3.py','demo/ablation/report.py','demo/ablation/plot.py')]+[ROOT/'tests/demo/test_ablation_b0_b3_paper_v3.py']+list((ROOT/'demo/_ablation_paper_v3').glob('*.py'))
  for p in pipeline:
   dst=out/'pipeline_snapshot'/p.relative_to(ROOT);dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,dst)
  write(out/'audit/PIPELINE_SOURCE_HASHES.json',{str(p.relative_to(ROOT)):sha(p) for p in pipeline})

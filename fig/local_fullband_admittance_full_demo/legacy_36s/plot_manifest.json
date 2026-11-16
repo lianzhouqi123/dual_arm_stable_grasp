@@ -1,0 +1,31 @@
+{
+  "run_name": "legacy_36s",
+  "source": "current run arrays only",
+  "generated_from_current_run": true,
+  "completed": true,
+  "pregrasp_samples": 8500,
+  "closed_loop_samples": 27500,
+  "images": [
+    "01_payload_position.png",
+    "02_payload_position_orientation_error.png",
+    "03_payload_trajectory.png",
+    "04_eef_physical_contact_wrench.png",
+    "05_physical_internal_wrench.png",
+    "06_internal_integral_force_moment.png",
+    "07_compliance_displacement.png",
+    "08_compliance_velocity.png",
+    "09_compliance_acceleration.png",
+    "10_residual_and_fullband_drive.png",
+    "11_R1_preload_and_Common.png",
+    "12_applied_torque_and_rate.png",
+    "13_actual_EEF_reference_motion.png",
+    "14_EEF_tracking_error.png",
+    "15_generated_mount_disturbance.png",
+    "16_physical_Internal_spectrum.png"
+  ],
+  "valid_contact_interval_s": [
+    8.500000000000728,
+    35.9990000000068
+  ],
+  "note": "抓持前无定义的接触/内力不填零；原必要预载单独显示；未从历史数据生成任何曲线。"
+}

@@ -17,6 +17,9 @@ def validate(out):
         checks[name]=bool(condition)
         if detail is not None: details[name]=safe(detail)
     frozen=read(out/'CONFIG_FROZEN.json'); hashes=read(out/'SOURCE_HASHES.json')
+    scenario=frozen['scenario']; plan=scenario_plan(scenario); windows=scenario_windows(scenario)
+    from . import evaluate as evaluate_module
+    evaluate_module.WINDOWS=windows
     check('frozen_control_byte_equal',sha(out/'inputs/FROZEN_CONFIG.json')==hashes['frozen_control_sha256'])
     check('runtime_uses_snapshot_fix','scratch_mjdata_mj_kinematics_comPos' in (ROOT/'developsuit/g2g2_a4_n_arm/runtime.py').read_text() and 'def kinematic_snapshot' in (ROOT/'developsuit/g2b_n3/runtime.py').read_text())
     check('frozen_controller_unchanged',read(out/'inputs/FROZEN_CONFIG.json')==frozen['frozen_controller'])
@@ -36,7 +39,9 @@ def validate(out):
         path=raw_path(out,case); statuspath=out/'logs'/f'{case}_STATUS.json'
         check(case+'_raw_exists',path.exists())
         if not path.exists(): continue
-        raw=load(path); status=read(statuspath); z=load(out/'disturbances'/f'{case}_DISTURBANCE.npz'); replay=generate(n)
+        raw=load(path); status=read(statuspath); z=load(out/'disturbances'/f'{case}_DISTURBANCE.npz')
+        noise_lo,noise_hi=plan['disturbance_window_ticks']
+        replay=generate(n,count=noise_hi-noise_lo,start_s=noise_lo*DT)
         check(case+'_external_sequence_replay_bitwise',all(np.array_equal(z[k],v) for k,v in replay.items()))
         check(case+'_external_sequence_hash',sha(out/'disturbances'/f'{case}_DISTURBANCE.npz')==seedrecord['streams'][case]['sha256'])
         check(case+'_cutoff_10Hz',float(z['cutoff_Hz'])==10 and abs(20*np.log10(abs(__import__('scipy.signal',fromlist=['sosfreqz']).sosfreqz(z['filter_sos'],worN=[10],fs=1000)[1][0]))+3.01029995664)<1e-9)
@@ -48,12 +53,13 @@ def validate(out):
         for i in range(n):
             if i in shared: check(f'{case}_robot{i}_shared_input',np.array_equal(shared[i],z['injected'][:,i]))
             else: shared[i]=z['injected'][:,i].copy()
-        count=len(raw['time']);ticks=raw['task_tick']; complete=count==27500 and status['completed'] and status['physical_steps']==27500
-        check(case+'_full_27500_physical_steps',complete,status)
+        count=len(raw['time']);ticks=raw['task_tick']; expected_count=plan['stop_tick']-START
+        complete=count==expected_count and status['completed'] and status['physical_steps']==expected_count
+        check(case+f'_full_{expected_count}_physical_steps',complete,status)
         check(case+'_canonical_time',np.array_equal(ticks,np.arange(START,START+count)) and np.max(abs(raw['time']-ticks*DT))<1e-12)
         ledger=load(out/'raw'/f'{case}_STEP_LEDGER.npz')['times']
         check(case+'_actual_step_ledger',len(ledger)==status['physical_steps'] and np.max(abs(np.diff(ledger,axis=1)-DT))<1e-9)
-        for phase,(lo,hi) in WINDOWS.items(): check(case+'_'+phase+'_window_samples',int(np.sum((ticks>=lo)&(ticks<hi)))==hi-lo)
+        for phase,(lo,hi) in windows.items(): check(case+'_'+phase+'_window_samples',int(np.sum((ticks>=lo)&(ticks<hi)))==hi-lo)
         internal,diag=recompute_internal(raw)
         check(case+'_internal_shape',internal.shape==(count,n,6))
         check(case+'_physical_internal_projection',diag['G_geometry_error']<1e-12 and diag['nullspace_residual']<1e-8 and diag['idempotency_error']<1e-12 and diag['saved_internal_error']<1e-9 and diag['saved_common_error']<1e-9 and diag['minimum_rank']==6 and diag['pinv_convention_error']<1e-12,diag)
@@ -80,7 +86,7 @@ def validate(out):
         check(case+'_original_torque_protections',not np.any(raw['requested_hard_limit']) and np.max(abs(tau))<80 and not np.any(raw['applied_saturation']),dict(max_requested=float(np.max(abs(raw['requested_torque']))),max_applied=float(np.max(abs(tau)))))
         check(case+'_command_decomposition',np.max(abs(raw['torque_decomposition_error']))<1e-9 and np.max(abs(raw['command_reconstruction_error']))<1e-9)
         check(case+'_forbidden_controller_paths_off',all(not np.any(raw[k]) for k in ('old_REF1_delta','old_Common_projection_delta','internal_JTF_torque','LF_torque')))
-        expected=np.zeros_like(raw['disturbance_applied_reference']);mask=(ticks>=26000)&(ticks<32000);expected[mask]=z['injected'][ticks[mask]-26000]
+        expected=np.zeros_like(raw['disturbance_applied_reference']);mask=(ticks>=noise_lo)&(ticks<noise_hi);expected[mask]=z['injected'][ticks[mask]-noise_lo]
         check(case+'_no_old_disturbance_overlay',np.array_equal(expected,raw['disturbance_applied_reference']))
         init=read(out/'validation'/f'{case}_INITIALIZATION.json'); k=np.array(init['mount_stiffness'])
         check(case+'_physical_disturbance_interface',np.max(abs(k[None]*expected-raw['disturbance_applied_generalized_force']))<1e-10 and bool(mask.any()) and np.max(abs(raw['base_mount_qpos'][mask,:,:3]))>1e-5)
@@ -92,8 +98,9 @@ def validate(out):
         provenance=read(out/'inputs'/label/'INPUT_PROVENANCE.json')
         check(case+'_grasp_radius_230mm',abs(float(provenance['grasp_radius_m'])-GRASP_RADIUS_M)<1e-12)
         check(case+'_grasp_weld_rebuilt_without_preparation',provenance['physical_preparation_steps']==0)
-        for phase,phase_id in [('Circle',6),('Disturbance',8)]:
-            lo,hi=WINDOWS[phase]; check(case+'_'+phase+'_phase_labels',np.all(raw['phase'][(ticks>=lo)&(ticks<hi)]==phase_id))
+        phase_ids={'Circle':6,'Disturbance':8}
+        for phase,(lo,hi) in windows.items():
+            check(case+'_'+phase+'_phase_labels',np.all(raw['phase'][(ticks>=lo)&(ticks<hi)]==phase_ids[phase]))
         if case=='G2': check('G2_axis_120_geometry',np.max(abs(np.array(init['axis_angles_deg'])-[0,120,240]))<1e-8)
         if case=='G4': check('G4_axis_90_geometry',np.max(abs(np.array(init['axis_angles_deg'])-[0,90,180,270]))<1e-8)
         check(case+'_raw_schema_hash',read(out/'raw'/f'{case}_SCHEMA.json')['raw_sha256']==sha(path))
@@ -103,7 +110,7 @@ def validate(out):
     with (out/'tables/TABLE_5_4_GENERALIZATION.csv').open(newline='') as f: csvrows=list(csv.reader(f))
     md=(out/'tables/TABLE_5_4_GENERALIZATION.md').read_text();mdrows=[line.strip('|').split('|') for line in md.splitlines() if line.startswith('|')][2:]
     tex=(out/'tables/TABLE_5_4_GENERALIZATION.tex').read_text();texrows=[line.removesuffix(' \\\\').split(' & ') for line in tex.splitlines() if line.startswith(tuple(v[1]+' &' for v in CASES.values()))]
-    check('paper_exactly_8_rows',len(target)==len(csvrows)-1==8)
+    check('paper_exactly_expected_rows',len(target)==len(csvrows)-1==len(CASES)*len(windows))
     check('CSV_MD_TEX_identical_to_independent_RAW',csvrows[0]==COLUMNS and csvrows[1:]==mdrows==texrows==target)
     renderpath=out/'figures/RENDER_MANIFEST.json';check('render_manifest_exists',renderpath.exists())
     if renderpath.exists():

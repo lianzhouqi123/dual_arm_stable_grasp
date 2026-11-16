@@ -2,6 +2,7 @@
 import csv
 import numpy as np
 from scipy.spatial.transform import Rotation
+from analysis.payload_com_metrics import com_tracking
 from .configuration import *
 
 COLUMNS=['Configuration','Phase','Position RMS (mm)','Position Peak (mm)','Orientation RMS (deg)',
@@ -15,6 +16,11 @@ def load(path):
 
 def orientation_error(actual,desired):
     return (Rotation.from_quat(desired[:,[1,2,3,0]])*Rotation.from_quat(actual[:,[1,2,3,0]]).inv()).magnitude()
+
+def position_tracking(raw):
+    return com_tracking(np.c_[raw['payload_pos'],raw['payload_quat']],
+                        np.c_[raw['payload_pos_des'],raw['payload_quat_des']],
+                        actual_com_world=raw['payload_COM_world'])
 
 def reconstruct_grasp(points,com):
     count,n,_=points.shape; G=np.tile(np.eye(6),(count,1,n))
@@ -49,7 +55,7 @@ def recompute_internal(raw,chunk=1000):
 
 def metrics(raw,case,internal=None):
     if internal is None: internal,_=recompute_internal(raw)
-    n=CASES[case][2]; pos=np.linalg.norm(raw['payload_pos']-raw['payload_pos_des'],axis=1)
+    n=CASES[case][2]; pos=position_tracking(raw)['error_norm_mm']/1000
     rot=orientation_error(raw['payload_quat'],raw['payload_quat_des'])
     tau=raw['applied_torque']; rate=np.full_like(tau,np.nan); rate[1:]=np.diff(tau,axis=0)/DT
     main=[]; perarm=[]; actuation=[]; validity=[]

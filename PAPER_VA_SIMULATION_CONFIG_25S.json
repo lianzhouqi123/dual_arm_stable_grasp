@@ -1,0 +1,112 @@
+{
+  "scenario_id": "C25_circle_with_noise",
+  "purpose": "paper V-A parameter manifest; not a directly executable simulator configuration",
+  "python_environment": "mujoco_warp_rl",
+  "python_version": "3.11.14",
+  "mujoco_version": "3.11.0",
+  "numpy_version": "2.4.6",
+  "scipy_version": "1.17.1",
+  "backend": "CPU",
+  "duration_s": 25.0,
+  "physical_steps": 25000,
+  "dt_s": 0.001,
+  "integrator": "Euler",
+  "pregrasp_end_s": 8.5,
+  "evaluation_window_s": [17.0, 25.0],
+  "evaluation_window_semantics": "half_open",
+  "evaluation_samples": 8000,
+  "time_indexing": {
+    "task_time_s": "global_index * dt_s",
+    "archived_schedule_time_s": "(global_index + 1) * dt_s",
+    "evaluation_global_indices": [17000, 25000],
+    "evaluation_last_task_time_s": 24.999,
+    "circle_phase_at_global_index_17000_rad": 0.0
+  },
+  "robots": {
+    "count": 2,
+    "arm_dof_per_robot": 6,
+    "rigid_grasp": true,
+    "payload_mass_kg": 0.25,
+    "payload_com_offset_body_m": [0.02, 0.0, 0.008],
+    "primary_nominal_payload_inertia_kg_m2": [0.02, 0.02, 0.02]
+  },
+  "reference": {
+    "anchor_definition": "post_weld_payload_com_pose",
+    "circle_plane": "world_YZ",
+    "circle_radius_m": 0.025,
+    "circle_period_s": 2.0,
+    "circle_start_s": 17.0,
+    "lift_height_m": 0.1,
+    "orientation": "constant_anchor_orientation",
+    "position_offset_m": [
+      "0",
+      "radius*sin(2*pi*(t-17)/period)",
+      "lift_height + radius*(cos(2*pi*(t-17)/period)-1)"
+    ]
+  },
+  "base_reference_disturbance": {
+    "axis_order": ["X", "Y", "Z", "Rx", "Ry", "Rz"],
+    "coordinate_definition": "six mount joint reference increments; translations in m and hinge rotations in rad",
+    "injection_window_s": [17.0, 25.0],
+    "injection_window_semantics": "half_open_task_time",
+    "samples": 8000,
+    "input_type": "equilibrium_reference_offset",
+    "filter": {
+      "type": "causal_Butterworth",
+      "order": 2,
+      "cutoff_hz": 10.0,
+      "cutoff_definition": "-3 dB",
+      "sample_hz": 1000.0,
+      "implementation": "scipy.signal.butter(..., output='sos') + sosfilt",
+      "warmup_samples": 2000,
+      "impulse_response_samples": 2000,
+      "input_scaling": "target_std / sqrt(sum(unit_impulse_response**2))",
+      "white_noise_rms_gain": 0.1489991045056353,
+      "sos": [[0.0009446918438401507, 0.0018893836876803015, 0.0009446918438401507, 1.0, -1.911197067426073, 0.9149758348014336]],
+      "initial_state": "filter 2000 independent warmup samples from zero state, then retain final state"
+    },
+    "target_stationary_output_std": {
+      "translation_m": [0.01, 0.01, 0.01],
+      "rotation_rad": [0.004, 0.004, 0.005]
+    },
+    "clip_sigma": 3.0,
+    "quintic_ramp_s": 0.5,
+    "envelope_formula": "r**3*(10-15*r+6*r**2), r=min(clip(k*dt/0.5,0,1),clip((7999-k)*dt/0.5,0,1))",
+    "processing_order": ["input_scaling", "causal_filter_with_warmup_state", "componentwise_3_sigma_clip", "multiply_quintic_envelope"],
+    "random_seed": 20261025,
+    "random_generator": "numpy.random.PCG64",
+    "seed_derivation": "SeedSequence(20261025).spawn(2), then each base_seed.spawn(2) for warmup and phase",
+    "warmup_stream_spawn_keys": [[0, 0], [1, 0]],
+    "phase_stream_spawn_keys": [[0, 1], [1, 1]],
+    "raw_standard_normal_shape_per_base": [8000, 6],
+    "stream_independence": "two independent robot streams; six independent axes",
+    "mount_stiffness": {
+      "translation_N_per_m": [50000.0, 50000.0, 70000.0],
+      "rotation_Nm_per_rad": [5000.0, 5000.0, 4000.0]
+    },
+    "application": "qfrc_applied[mount_dofs] = mount_stiffness * reference"
+  },
+  "controller_rates": {
+    "local_control_hz": 1000,
+    "primary_communication_hz": 100,
+    "neighbor_motion_smoothing_ms": 5,
+    "admittance_integrator": "RK4",
+    "admittance_dt_s": 0.001
+  },
+  "initialization_seed": 20261027,
+  "solver": {
+    "cone": "elliptic",
+    "impratio": 100,
+    "iterations": 100,
+    "tolerance": 1e-8
+  },
+  "source_of_truth": {
+    "archive": "results/circle_with_noise_20261108/comparison",
+    "environment": "results/circle_with_noise_20261108/comparison/config/environment.json",
+    "task_schedule": "results/circle_with_noise_20261108/comparison/full/B0_full36/task_schedule.npz",
+    "frozen_disturbance": "results/circle_with_noise_20261108/comparison/raw/frozen_disturbance.npz",
+    "disturbance_audit": "results/circle_with_noise_20261108/comparison/audit/disturbance_generation.json",
+    "parameter_audit": "COMLA_VA_VC_PARAMETER_AUDIT_20261109.md"
+  },
+  "controller_parameter_version_note": "Updated PDF Table I matches current workspace gains, which differ from the 2026-11-08 archive; this manifest covers shared task, disturbance and timing settings, not a claim that the gains or performance results are identical."
+}

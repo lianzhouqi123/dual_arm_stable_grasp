@@ -11,8 +11,10 @@ from scipy.spatial.transform import Rotation
 from .local_admittance_primitives import compose_local, so3_jacobian_and_rate
 
 CONTROL_VERSION = "A4_LINEAR_POWER_DUAL_G1_LOCAL_EEF_PD_1KHZ_G2G5"
-LOCAL_KP = np.full(6, 444.1321980490211)
-LOCAL_KD = np.full(6, 56.548667764616276)
+# Shared rounded gains for both arms; the demo keeps the same values in its
+# top-level configuration and this module is the actual A4 execution source.
+LOCAL_KP = np.full(6, 440.0)
+LOCAL_KD = np.full(6, 70.0)
 FACTORS = {"B0": (True, True), "B1": (False, False),
            "B2": (True, False), "B3": (False, True)}
 

@@ -12,12 +12,13 @@ import shutil
 import sys
 
 from .offline import no_physics
+from .payload_com_metrics import POSITION_DEFINITION
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS = {
-    'ablation': ROOT / 'results/ablation_b0_b3_g2g5_paper_v3',
-    'comparison': ROOT / 'results/ch5_3_comparative_studies_20261030',
-    'generalization': ROOT / 'results/ch5_4_a4_generalization_10hz10mm_v1',
+    'ablation': ROOT / 'results/ablation_b0_b3_rounded_25s_20261109',
+    'comparison': ROOT / 'results/comparison_rounded_25s_c0_20261109',
+    'generalization': ROOT / 'results/generalization_rounded_25s_20261109',
 }
 TITLES = {'ablation': '消融实验', 'comparison': '三方法对比实验',
           'generalization': '泛化实验'}
@@ -75,10 +76,12 @@ def require_raw(kind, source):
 
 def ablation(source, out, mode):
     import numpy as np
-    from demo._ablation_paper_v3.common import GROUPS, WINDOWS
+    from demo._ablation_paper_v3.common import GROUPS, WINDOWS, configure_windows
+    configuration = json.loads((source / 'EXPERIMENT_CONFIGURATION.json').read_text())
+    configure_windows(configuration.get('scenario', 'legacy_36s'))
     from demo._ablation_paper_v3.evaluate import (
         load, internal_reconstruction, phase_metrics, relative, interactions,
-        csvwrite, FIELDS, HEADERS, formatted)
+        csvwrite, FIELDS, HEADERS, formatted, position_tracking)
 
     for folder in ('audit', 'figures_data'):
         (out / folder).mkdir(exist_ok=True)
@@ -90,12 +93,19 @@ def ablation(source, out, mode):
         values = phase_metrics(z, group, internal)
         for key in rows:
             rows[key].extend(values[key])
-        position = 1000 * np.linalg.norm(z['object_pose'][:, :3] - z['desired_pose'][:, :3], axis=1)
+        tracking = position_tracking(z)
+        position = tracking['error_norm_mm']
+        write(out / 'audit' / f'{group}_COM_TRACKING.json', {
+            'offset_body_m': tracking['offset_body_m'].tolist(),
+            'reconstruction_max_m': tracking['reconstruction_max_m']})
         for phase, (lo, hi) in WINDOWS.items():
             mask = (z['global_index'] >= lo) & (z['global_index'] < hi)
             curves[phase].update({group + '_time': z['time'][mask],
                 group + '_global_index': z['global_index'][mask],
-                group + '_position_error_mm': position[mask]})
+                group + '_position_error_mm': position[mask],
+                group + '_position_error_COM_world_m': tracking['error_world_m'][mask],
+                group + '_actual_COM_world_m': tracking['actual_com_world'][mask],
+                group + '_desired_COM_world_m': tracking['desired_com_world'][mask]})
         del z, internal
     rows['main'].sort(key=lambda r: (list(WINDOWS).index(r['phase']), list(GROUPS).index(r['method'])))
     csvwrite(out / 'ablation_phase_metrics.csv', [
@@ -119,7 +129,9 @@ def ablation(source, out, mode):
         plot(out)
     if mode != 'plot':
         lines = ['# 消融实验：已有RAW独立复算', '', f'输入：`{source}`。本次物理步数为0。', '', table,
+            '位置 RMS、Peak、误差曲线与 3 mm 阈值统一使用载荷 COM；向量误差为实际 COM 减期望 COM。两侧位姿分别旋转同一个固定 body→COM 偏移。',
             'B0=F+R；B1=Primary-only；B2=仅F；B3=仅R。Force/Moment分别按臂数归一化；力矩率保留窗口前一实际样本。',
+            '本次位置参考点修正保留原接触 wrench、抓持映射和测量时序，未重新定义各接触力矩。',
             '配置、种子和原运行资格以输入目录冻结记录为准；本报告不重新认证运行时源码或物理安全。', '',
             '## 相对变化（负值为降低）', '']
         lines.extend(f"- {r['phase']} / {r['method']} 相对 {r['reference']}，{r['metric']}：{r['change_percent']:+.4f}%"
@@ -158,10 +170,14 @@ def generate(kind, source, out, mode='all'):
         before = input_hashes(source)
         {'ablation': ablation, 'comparison': comparison,
          'generalization': generalization}[kind](source, out, mode)
+        write(out / 'POSITION_EVALUATION.json', POSITION_DEFINITION)
         after = input_hashes(source)
         record = {'kind': kind, 'source': str(source), 'output': str(out), 'mode': mode,
                   'physics_steps': 0, 'input_files': before, 'input_unchanged': before == after,
                   'simulator_imported': 'mujoco' in sys.modules,
+                  'position_reference': 'payload_COM',
+                  'position_error_vector': 'actual_COM_world - desired_COM_world',
+                  'wrench_convention_changed': False,
                   'offline_analysis': True}
         write(out / 'INPUT_PROVENANCE.json', record)
         if before != after:
@@ -197,6 +213,9 @@ def main(kind=None, mode='all'):
         destination.mkdir(exist_ok=True)
         print(f'{TITLES[name]}: {source} -> {destination}', flush=True)
         records[name] = generate(name, source, destination, mode)
+    if kind is None:
+        from .paper_com_tables import export_tables
+        export_tables(out, sources)
     # Record modules actually used by this analysis; do not make offline
     # reporting depend on unrelated experiment runners or render backends.
     code = {Path(module.__file__).resolve() for module in tuple(sys.modules.values())
@@ -209,8 +228,12 @@ def main(kind=None, mode='all'):
     links = '\n'.join(f"- {TITLES[name]}：[{name}]({name}/)" if kind is None else f'- {TITLES[name]}：当前目录'
                       for name in sources)
     (out / 'README.md').write_text('# 论文图表与报告\n\n已有RAW独立复算；本次物理步数0。输入SHA256前后保持一致。\n\n'
-                                   + links + '\n\n数值来自各实验冻结定义；泛化与其余两实验的扰动有限序列标定存在差异，不能拼作同工况跨实验排名。\n'
+                                   + links + '\n\n位置 RMS、Peak、误差时序和阈值统计统一使用载荷 COM，向量误差为实际减期望；姿态和各实验原有接触 wrench/抓持映射/测量时序保持不变。归档中的旧 body-origin 位置表不可与本次 COM 表混用。\n'
+                                   '泛化与其余两实验的扰动有限序列标定存在差异，不能拼作同工况跨实验排名。\n'
                                    '场景图直接复用原实验图片，不加载模型或checkpoint。\n')
+    if kind is None:
+        with (out / 'README.md').open('a') as stream:
+            stream.write('\n论文四位小数表格（CSV/MD/LaTeX）见 `tables/`，逐项修改及英文替换句见 [COM_CORRECTIONS.md](COM_CORRECTIONS.md)。\n')
     print('OUTPUT', out, flush=True)
 
 

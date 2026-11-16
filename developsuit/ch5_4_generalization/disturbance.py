@@ -5,8 +5,8 @@ from .configuration import SEED, DT
 
 STD = np.array([.01,.01,.01,.004,.004,.005])
 
-def generate(n):
-    count=6000; warmup=2000
+def generate(n, *, count=6000, start_s=26.):
+    warmup=2000
     sos=butter(2,10.,fs=1/DT,output='sos')
     impulse=np.zeros(warmup); impulse[0]=1
     gain=np.sqrt(np.sum(sosfilt(sos,impulse)**2)); input_std=STD/gain
@@ -24,7 +24,7 @@ def generate(n):
     envelope=phase**3*(10-15*phase+6*phase**2)
     clipped=np.clip(filtered,-3*STD,3*STD); injected=clipped*envelope[:,None,None]
     freq,psd=welch(filtered,fs=1/DT,nperseg=2000,noverlap=1000,axis=0)
-    return dict(time=26+index*DT, raw_white=raw,raw_input=raw*input_std,filtered_before_calibration=before,
+    return dict(time=start_s+index*DT, raw_white=raw,raw_input=raw*input_std,filtered_before_calibration=before,
         filtered=filtered,clipped=clipped,injected=injected,envelope=envelope,filter_sos=sos,
         initial_filter_state=np.array(states),phase_stream_spawn_keys=np.array(keys),seed=SEED,
         robot_id=np.arange(n),axis_names=np.array(['x','y','z','Rx','Ry','Rz']),dt_s=DT,cutoff_Hz=10.,filter_order=2,

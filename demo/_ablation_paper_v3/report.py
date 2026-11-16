@@ -72,6 +72,8 @@ def report(out,rows,changes,interactions):
 
 正式Contact Observer仅使用原本臂F/T、惯性补偿及原局部测量代理。F_contact与F_I_phys按原冻结实现存于载荷旋转坐标轴、各EEF参考点；G的力矩臂为同坐标轴的EEF−实际载荷COM。保留原1ms已完成测量反馈和current-state几何语义，不改控制器或投影时序。独立后处理从EEF、COM与旋转重建G，再计算I−Gᵀ(GGᵀ)⁻¹G，逐样本检查重构、零空间、幂等、对称和秩，数值容差与最大残差见`audit/PHYSICAL_INTERNAL_AUDIT.json`。
 
+位置RMS、Peak、误差时序及位置阈值统计统一使用载荷COM；向量误差为实际COM减期望COM。实际和期望body位姿分别以各自姿态旋转同一个固定body→COM偏移。该位置评价修正不改变接触wrench参考点、抓持映射或测量时序。
+
 Force/Moment RMS按n=2归一化，因此恰为旧stacked RMS/√2；姿态采用SO(3)短弧角。力矩率来自实际actuator_force完整序列1ms后向差分，17.000/26.000 s分别保留16.999/25.999 s真实前拍，不置零、不去峰。主表为全部12个关节通道的均方聚合。执行成本表保存每关节及总体RMS、峰值和入口跳变。
 
 ## 真实监测与数值审计
@@ -82,7 +84,7 @@ MONITOR_ONLY只将原白名单raise替换成事件记录；NaN/Inf、BADQPOS/BAD
 
 ## 正式图及可复算性
 
-`fig_ablation_internal.pdf/png`为零起点2×2柱状图；`fig_ablation_position_tracking.pdf/png`为两个阶段原始1kHz误差范数曲线，无平滑、错位或删峰。PDF为矢量，PNG≥300dpi。真实柱高、曲线数组、峰值和数据哈希存于`figures_data/`及`audit/FIGURE_DATA_AUDIT.json`，自动测试与主表和RAW核对。
+`fig_ablation_internal.pdf/png`为Circle阶段的力/力矩并排柱状图；`fig_ablation_position_tracking.pdf/png`为17–21 s位置误差曲线，显示时间平移为0–4 s，无平滑、参考线或删峰。坐标量采用式(74)–(75)的论文符号，配置标签为B0–B3；两图采用Times New Roman、70 mm宽度，PDF为矢量，PNG为1200 dpi。真实柱高、曲线数组、峰值和数据哈希存于`figures_data/`及`audit/FIGURE_DATA_AUDIT.json`，自动测试与主表和RAW核对。
 
 ## 工作区并行变化说明
 
@@ -100,8 +102,8 @@ MONITOR_ONLY只将原白名单raise替换成事件记录；NaN/Inf、BADQPOS/BAD
 cd {ROOT}
 conda activate mujoco_warp_rl
 {command} --output results/ablation_b0_b3_g2g5_paper_v3_replay
-python -B demo/postprocess_ablation_b0_b3_paper_v3.py --data results/ablation_b0_b3_g2g5_paper_v3_replay --output results/ablation_v3_report_replay
-python -B demo/plot_ablation_b0_b3_paper_v3.py --data results/ablation_b0_b3_g2g5_paper_v3_replay --output results/ablation_v3_figures_replay
+python -B demo/ablation/report.py --data results/ablation_b0_b3_g2g5_paper_v3_replay --output results/ablation_v3_report_replay
+python -B demo/ablation/plot.py --data results/ablation_b0_b3_g2g5_paper_v3_replay --output results/ablation_v3_figures_replay
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OPENBLAS_NUM_THREADS=1 python -B -m pytest tests/demo/test_ablation_b0_b3_paper_v3.py -q -p no:cacheprovider
 {command} --validate-only
 ```

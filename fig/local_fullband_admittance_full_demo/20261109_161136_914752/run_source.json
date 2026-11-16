@@ -1,0 +1,9 @@
+{
+  "run_name": "20261109_161136_914752",
+  "data_directory": "/home/yinwz4/vscode_project/dual_arm_stable_grasp/results/local_fullband_admittance_full_demo/20261109_161136_914752",
+  "generated_from_current_run": true,
+  "completed": true,
+  "physical_steps": 36000,
+  "closed_loop_samples": 27500,
+  "timeseries_sha256": "b7f163ccb4be27d39704da5c4d4f614e2e55af4394f1739068cd33909982473e"
+}

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Chapter 5.3: frozen from-zero trials and step-free independent analysis."""
+"""Run Proposed/Liu/Carriero from zero and save independent experiment data."""
 import os
 import sys
 from pathlib import Path
+
+# circle_with_noise：17–25 s 同时跟踪circle并施加滤波白噪声，25 s结束。
+# legacy_36s：原circle与disturbance分开的36 s场景。
+EXPERIMENT_SCENARIO = "circle_with_noise"
 
 for key in ('OPENBLAS_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
     os.environ[key] = '1'
@@ -14,4 +18,4 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from demo._ch5_3.pipeline import main
 
 if __name__ == '__main__':
-    main()
+    main(default_scenario=EXPERIMENT_SCENARIO)

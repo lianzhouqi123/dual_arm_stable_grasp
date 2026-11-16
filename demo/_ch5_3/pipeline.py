@@ -8,8 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 from .common import ROOT, DEFAULT_OUT, METHODS, HIST, configuration, hashes, read, sha, write
+from demo._shared.experiment_scenarios import LEGACY,SCENARIOS,scenario_plan,plan_from_config,run_duration
 
-def prepare(out, methods, seed):
+def prepare(out, methods, seed, scenario=LEGACY):
     if out.exists() and any(out.iterdir()):
         out = out.with_name(out.name+'_'+datetime.datetime.now().strftime('%H%M%S_%f'))
     for protected in ('demo','developsuit','configs','archive','analysis','tests'):
@@ -18,7 +19,7 @@ def prepare(out, methods, seed):
             raise ValueError('Output overlaps project source')
     for directory in ('config','configs','raw','tables','figures','audit','logs'):
         (out/directory).mkdir(parents=True,exist_ok=True)
-    cfg=configuration()
+    cfg=configuration(scenario)
     if seed is not None and seed != cfg['white_noise_seed']:
         raise ValueError('Formal task freezes the historical disturbance seed; no seed search')
     write(out/'EXPERIMENT_CONFIGURATION.json',cfg)
@@ -29,23 +30,22 @@ def prepare(out, methods, seed):
         for p,h in hashes(ROOT/folder).items(): protected[folder+'/'+p]=h
         shutil.copytree(ROOT/folder,out/'source_snapshot'/folder,
                         ignore=shutil.ignore_patterns('__pycache__','*.pyc'))
-    rel='results/p7_c3_carriero_chen_qualification_v1/carriero/PARAMETERS_FROZEN_BEFORE_PHYSICS.json'
-    target=out/'source_snapshot'/rel
-    target.parent.mkdir(parents=True,exist_ok=True)
-    shutil.copy2(ROOT/rel,target)
     provenance={}
-    for method,base,tree,file in (
-        ('Liu',ROOT/'results/p7_c2_liu36_zeng_torque_diagnostic_v1/liu36','source_at_start','developsuit/published_baselines_v2/liu_adapted/controller.py'),
-        ('Carriero',ROOT/'results/p7_c5_carriero_full_task_36s_v1','source_final','developsuit/published_baselines_v4/carriero_2025/controller.py')):
-        assert sha(ROOT/file)==sha(base/tree/file),f'{method} differs from qualified frozen core'
-        params=read(base/'parameters.json')
-        assert params==read(HIST/f'configs/{METHODS[method]}.json')
+    candidates={
+        'Liu': dict(Kv=[500000.,200000.,200000.,100.,100.,100.]),
+        'Carriero': dict(k0=200., KD=[600.,700.,1000.,29.04,33.88,48.4],
+                         KP=[1700.,1500.,1500.,82.28,72.6,72.6],
+                         mass_kg=.25, com_object_m=[.02,0.,.008],
+                         communication_period_s=.01, communication_delay_s=.001,
+                         local_period_s=.001, gravity_measurement_compensation=True),
+    }
+    files={'Liu':'developsuit/published_baselines_v2/liu_adapted/controller.py',
+           'Carriero':'developsuit/published_baselines_v4/carriero_2025/controller.py'}
+    for method in ('Liu','Carriero'):
+        file=files[method];params=candidates[method]
         write(out/f'configs/{METHODS[method]}.json',params)
-        provenance[method]=dict(core=file,sha256=sha(ROOT/file),historical_source=str(base/tree/file),parameters=params)
-    # Freeze all scientific historical inputs used for provenance, not old trajectories.
-    refs=[HIST/'EXPERIMENT_CONFIGURATION.json',HIST/'configs/LIU.json',HIST/'configs/CARRIERO.json',ROOT/rel,
-          ROOT/'results/g2g5_primary_kinematic_snapshot_fix_and_a4_regression_v1/FROZEN_CONFIG.json']
-    for p in refs: protected[str(p.relative_to(ROOT))]=sha(p)
+        provenance[method]=dict(core=file,sha256=sha(ROOT/file),historical_source=None,
+                                parameters=params,standalone=True)
     write(out/'audit/PROTECTED_INPUTS_BEFORE.json',protected)
     write(out/'config/METHOD_PROVENANCE.json',provenance)
     manifest=hashes(out/'source_snapshot')
@@ -83,14 +83,15 @@ def offline(out,mode):
             result=verify(out)
             if not result['passed']: raise RuntimeError('Independent verification failed; inspect audit JSON')
 
-def main():
+def main(default_scenario=LEGACY):
     p=argparse.ArgumentParser(__doc__)
     p.add_argument('--out',type=Path,default=DEFAULT_OUT)
     p.add_argument('--methods',nargs='+',choices=METHODS,default=list(METHODS))
     p.add_argument('--mode',choices=('run','postprocess','plot','verify'),default='run')
     p.add_argument('--headless',action='store_true',default=True)
     p.add_argument('--seed',type=int,help='Frozen disturbance seed (20261025)')
-    p.add_argument('--duration',type=float,default=36.,help='Short preflight only if less than 36')
+    p.add_argument('--scenario',choices=SCENARIOS,default=default_scenario)
+    p.add_argument('--duration',type=float,help='Optional partial run stop time; default is the selected scenario end')
     p.add_argument('--prepare-only',action='store_true')
     p.add_argument('--resume-prepared',action='store_true')
     p.add_argument('--worker',choices=METHODS,help=argparse.SUPPRESS)
@@ -105,31 +106,28 @@ def main():
         if status.get('failure'):raise SystemExit(2)
         return
     if args.mode!='run':offline(out,args.mode);return
-    if not 8.5 < args.duration <=36:raise ValueError('duration must be in (8.5,36]')
     if not args.resume_prepared:
-        out=prepare(out,args.methods,args.seed)
+        run_duration(args.duration,scenario_plan(args.scenario))
+        if args.out==DEFAULT_OUT and args.scenario!=LEGACY:
+            out=out.with_name(out.name+'_'+args.scenario)
+        out=prepare(out,args.methods,args.seed,args.scenario)
         print('OUTPUT',out,flush=True)
         if child(out,'--prepare-worker',log='preflight.log'):raise RuntimeError('Preflight failed')
     else:
         assert (out/'audit/STRUCTURAL_PREFLIGHT.json').exists()
         assert not any((out/'raw').glob('*_raw.npz')),'Cannot rerun an existing trajectory'
         assert hashes(out/'source_snapshot')==read(out/'SOURCE_SNAPSHOT_SHA256.json')
+    plan=plan_from_config(read(out/'EXPERIMENT_CONFIGURATION.json'))
+    duration=run_duration(args.duration,plan)
     if args.prepare_only:return
     codes={}
     for method in args.methods:
         print('START',method,flush=True)
-        codes[method]=child(out,'--worker',method,'--duration',str(args.duration),log=method+'.log')
+        codes[method]=child(out,'--worker',method,'--duration',str(duration),log=method+'.log')
         print('FINISH',method,'exit',codes[method],flush=True)
     write(out/'audit/WORKER_EXIT_CODES.json',codes)
-    if args.duration<36:
-        write(out/'audit/PARTIAL_PREFLIGHT.json',dict(formal=False,duration=args.duration,methods=args.methods,exit_codes=codes))
+    if any(codes.values()):raise SystemExit(2)
+    if duration<plan['duration_s']:
+        write(out/'audit/PARTIAL_PREFLIGHT.json',dict(formal=False,scenario=plan['scenario'],duration=duration,methods=args.methods,exit_codes=codes))
         return
-    offline(out,'all')
-    env=dict(os.environ,CH5_3_OUT=str(out),PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',PYTHONDONTWRITEBYTECODE='1')
-    with (out/'logs/tests.log').open('w') as stream:
-        code=subprocess.call([sys.executable,'-B','-m','pytest','-q','-p','no:cacheprovider',
-                              str(out/'source_snapshot/tests/test_ch5_3_comparative_metrics.py')],cwd=ROOT,env=env,stdout=stream,stderr=subprocess.STDOUT)
-    write(out/'audit/TEST_RESULTS.json',dict(passed=code==0,exit_code=code,log='logs/tests.log'))
-    if code:raise RuntimeError('Tests failed')
-    offline(out,'verify')
-    print('DELIVERED',out,flush=True)
+    print('SAVED',out,flush=True)

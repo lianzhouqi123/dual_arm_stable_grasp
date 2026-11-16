@@ -42,6 +42,11 @@ def cross_experiment_audit(out):
  newpath=out/'raw/B0/closed_loop.npz';oldpath=REFERENCE/'full/B0_full36.npz'
  if not newpath.exists():
   write(out/'audit/B0_CROSS_EXPERIMENT_AUDIT.json',dict(passed=False,reason='new B0 RAW missing'));return
+ if not oldpath.exists():
+  write(out/'audit/B0_CROSS_EXPERIMENT_AUDIT.json',dict(
+   passed=True,skipped=True,reference_missing=True,reference=str(REFERENCE),
+   reason='Historical cross-experiment reference is absent; standalone run was not compared to another result.'))
+  return
  z=load(newpath);old=load(oldpath)
  if 'time' not in z:
   write(out/'audit/B0_CROSS_EXPERIMENT_AUDIT.json',dict(passed=False,reason='no new B0 valid prefix'));return

@@ -10,6 +10,10 @@ import json
 from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
+if __package__:
+    from .payload_com_metrics import com_tracking
+else:
+    from payload_com_metrics import com_tracking
 
 METHODS=('Proposed','Liu','Carriero')
 PHASES={'Circle':(17000,25000),'Disturbance':(26000,32000)}
@@ -17,6 +21,16 @@ METRICS=('Position RMS (mm)','Position Peak (mm)','Orientation RMS (deg)','Orien
          'Internal Force RMS (N)','Internal Moment RMS (N·m)','Torque-rate RMS (N·m/s)')
 FIELDS=('Phase','Method',*METRICS)
 DT=.001
+
+def configure_phases(out):
+    """Use only the selected evaluation stage for the 25 s composite task."""
+    global PHASES
+    cfg=read(Path(out)/'config/frozen_experiment_config.json')
+    if cfg.get('scenario') == 'circle_with_noise':
+        PHASES={'Circle':(17000,25000)}
+    else:
+        PHASES={'Circle':(17000,25000),'Disturbance':(26000,32000)}
+    return PHASES
 
 def sha(path):
     with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
@@ -88,9 +102,9 @@ def rms(a):
 def pose_errors(actual,desired,offset):
     actual=np.asarray(actual);desired=np.asarray(desired)
     Ra=Rotation.from_quat(actual[:,[4,5,6,3]]);Rd=Rotation.from_quat(desired[:,[4,5,6,3]])
-    actual_com=actual[:,:3]+Ra.apply(np.broadcast_to(offset,(len(actual),3)).copy())
-    desired_com=desired[:,:3]+Rd.apply(np.broadcast_to(offset,(len(desired),3)).copy())
-    return desired_com-actual_com,(Rd*Ra.inv()).as_rotvec(),actual_com,desired_com
+    tracking=com_tracking(actual,desired,offset_body=offset)
+    return (tracking['error_world_m'],(Rd*Ra.inv()).as_rotvec(),
+            tracking['actual_com_world'],tracking['desired_com_world'])
 
 def torque_rate(torque,previous,dt=DT):
     torque=np.asarray(torque,dtype=float)
@@ -195,13 +209,13 @@ def input_hashes(out):
             for p in sorted((out/directory).rglob('*')) if p.is_file()}
 
 def postprocess(out, *, source=None):
-    out=Path(out);source=Path(source) if source is not None else out;before=input_hashes(source);rows=[];per=[];execution=[];details={}
+    out=Path(out);source=Path(source) if source is not None else out;configure_phases(source);before=input_hashes(source);rows=[];per=[];execution=[];details={}
     # Executed controller snapshots remain immutable. Any subsequent, purely
     # offline reporting correction has its own exact source copy and hashes.
     import shutil
     analysis_root=Path(__file__).resolve().parent
     manifest={}
-    for file in ('__init__.py','ch5_3_independent_metrics.py','ch5_3_paper_figures.py'):
+    for file in ('__init__.py','payload_com_metrics.py','ch5_3_independent_metrics.py','ch5_3_paper_figures.py'):
         analysis_source=analysis_root/file;target=out/'analysis_source_snapshot/analysis'/file
         target.parent.mkdir(parents=True,exist_ok=True)
         if analysis_source.resolve()!=target.resolve():shutil.copy2(analysis_source,target)
@@ -256,14 +270,17 @@ def postprocess(out, *, source=None):
 def generate_report(out,rows,effects,execution,details,*,source=None):
     source=Path(source) if source is not None else out
     cfg=read(source/'config/frozen_experiment_config.json')
+    duration=cfg.get('duration_s',36.)
+    phase_description='、'.join(f'{phase}=[{lo*DT:g},{hi*DT:g})s' for phase,(lo,hi) in PHASES.items())
+    noise_lo,noise_hi=cfg.get('disturbance_window_ticks',[26000,32000])
     lines=['# 第五章5.3 Comparative Studies','',
       '本轮三组为从0秒新运行，历史轨迹不参与计算；正式数值由独立NumPy/SciPy模块从raw重算。',
-      f"固定初始化seed={cfg['initialization_seed']}、扰动seed={cfg['white_noise_seed']}，1ms物理步，36s，预抓取0–8.5s，Circle=[17,25)s、Disturbance=[26,32)s。",'',
+      f"固定初始化seed={cfg['initialization_seed']}、扰动seed={cfg['white_noise_seed']}，1ms物理步，{duration:g}s，预抓取0–8.5s，{phase_description}。",'',
       'Proposed严格调用当前生产G2–G5 Primary+A4同一attach_a4(group=B0)，Primary100Hz、本地1kHz、原RBF；Secondary Relative/Common关闭。Liu保留Eq9分布式运动修正及独立速度PI，Carriero保留六维分散式导纳、分布式估计及独立速度PI；未调参或借用Proposed补偿。',
-      '2阶10Hz低通目标XYZ标准差各10mm是包络/裁剪前稳态定义，不强制有限6s样本恰为10mm；共享时序只生成一次。扰动通过安装座参考转换为广义力，实际基座位移是闭环响应。',
+      f'2阶10Hz低通目标XYZ标准差各10mm是包络/裁剪前稳态定义，不强制有限{(noise_hi-noise_lo)*DT:g}s样本恰为10mm；共享时序只生成一次。扰动通过安装座参考转换为广义力，实际基座位移是闭环响应。',
       '',markdown(rows),'',
       '位置以COM为参考；姿态log(Rd Ro^T)最短弧；Internal用独立正式Observer、当前实际抓持几何与Moore–Penrose投影。Force/Moment含1/2臂归一化，不能直接与旧堆叠值混排。Applied torque为真实actuator_force；力矩率先连续1ms差分，再截窗。正式Torque-rate RMS分母为N×12关节，堆叠版本另列辅助表。',
-      '', '## Circle与Disturbance结果', '']
+      '', '## 所选阶段结果', '']
     for phase in PHASES:
         entries=[r for r in rows if r['Phase']==phase and r[METRICS[0]] is not None]
         if not entries:lines.append(phase+'：无完整合格阶段，不排名。');continue
@@ -274,11 +291,12 @@ def generate_report(out,rows,effects,execution,details,*,source=None):
             lines.append('Proposed相对'+method+'：'+ '；'.join(e['Metric']+f" {e['Change_percent']:+.2f}%" for e in changes if e['Change_percent'] is not None)+'。负值表示该指标更低。')
     lines.extend(['','## 执行、通信与恢复',''])
     for ex in execution:
-        lines.append(f"{ex['Phase']}/{ex['Method']}：完整36s={ex['full36_complete']}，阶段{ex['samples']}点，控制{ex['control_Hz']:.0f}Hz，每臂发送{ex['send_Hz_per_robot']:.3f}Hz，接收延迟中位{ex['actual_latency_median_s']:.6f}s；实际力矩RMS/峰{ex['applied_torque_RMS_Nm']:.4f}/{ex['applied_torque_peak_Nm']:.4f}Nm，力矩率峰{ex['torque_rate_peak_component_Nm_s']:.2f}Nm/s；>80Nm步数{ex['applied_above80_steps']}，关节越界{ex['joint_limit_steps']}，weld全有效={ex['weld_all_active']}，warning={ex['solver_warning_count']}。")
+        lines.append(f"{ex['Phase']}/{ex['Method']}：实际物理步数{ex['physical_steps']}（计划{round(duration/DT)}），阶段{ex['samples']}点，控制{ex['control_Hz']:.0f}Hz，每臂发送{ex['send_Hz_per_robot']:.3f}Hz，接收延迟中位{ex['actual_latency_median_s']:.6f}s；实际力矩RMS/峰{ex['applied_torque_RMS_Nm']:.4f}/{ex['applied_torque_peak_Nm']:.4f}Nm，力矩率峰{ex['torque_rate_peak_component_Nm_s']:.2f}Nm/s；>80Nm步数{ex['applied_above80_steps']}，关节越界{ex['joint_limit_steps']}，weld全有效={ex['weld_all_active']}，warning={ex['solver_warning_count']}。")
     for method,v in details.items():
+        if duration<=32:continue
         r=v['recovery'];lines.append(f"{method}：32s后连续100ms满足COM 3mm/2°的首次延迟="+(f"{r['delay_s']:.3f}s" if r['delay_s'] is not None else f"N/A，观察{r['observed_s']:.3f}s仍未恢复（右删失）")+'。')
     lines.extend(['','## Tracking–Internal取舍与方法边界','',
-      '图1用Disturbance正式RMS定位三种方法，图2显示原始1kHz瞬时跨臂均方根，不作平滑或裁剪。跟踪精度、Force、Moment和执行成本可能有不同排名；较低内力不自动等价于更准确运动，更快跟踪也可能伴随更高力矩变化率。以上百分比和辅助执行表共同界定优势与代价。',
+      '图1用所选正式阶段RMS定位三种方法，图2显示原始1kHz瞬时跨臂均方根，不作平滑或裁剪。跟踪精度、Force、Moment和执行成本可能有不同排名；较低内力不自动等价于更准确运动，更快跟踪也可能伴随更高力矩变化率。以上百分比和辅助执行表共同界定优势与代价。',
       'Proposed在Primary协调之外用本地全频残差导纳和EEF反馈；Liu低频关节修正保持、Carriero分散式导纳与邻臂wrench估计具有不同信息流。三组统一物理工况与评价，不声称完全相同通信预算或继承原论文理想输入定理。',
       '', '## 定义差异与局限','',
       '旧表位置为body-origin，本轮用真实/期望COM；旧Force/Moment为堆叠RMS，本轮加入臂归一化。旧比较中基线绘图评价fresh包与Proposed完成包相位不同，本轮统一同一完成包协议并将wrench搬运到当前EEF点；两套记录都保存，DEFINITION_AND_RECOVERY_DIAGNOSTICS.json解释差异。控制轨迹没有因评价定义而改变。',
@@ -287,7 +305,7 @@ def generate_report(out,rows,effects,execution,details,*,source=None):
     (out/'REPORT_zh.md').write_text('\n'.join(lines)+'\n')
 
 def verify(out):
-    out=Path(out);before=input_hashes(out);checks={};per_method={};data={};statuses={};truth_checks={};base_responses={};noise=load(out/'raw/frozen_disturbance.npz')
+    out=Path(out);configure_phases(out);before=input_hashes(out);checks={};per_method={};data={};statuses={};truth_checks={};base_responses={};noise=load(out/'raw/frozen_disturbance.npz')
     original=read(out/'config/run_manifest.json')['workspace_root']
     protected=read(out/'audit/PROTECTED_INPUTS_BEFORE.json')
     all_changes=[name for name,h in protected.items() if not (Path(original)/name).exists() or sha(Path(original)/name)!=h]

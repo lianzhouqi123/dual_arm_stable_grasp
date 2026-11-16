@@ -16,7 +16,7 @@ from .common import DT,config
 OWNED=('controller','locals','hf_nodes','smoothers','previous','tick','time_origin','last_motion_epoch','read_counts','last_applied_tick')
 class Runtime(OriginalRuntime):
  def __init__(self,m,d,xml,cal,archived):
-  super().__init__(m,d,xml,cal,tick=archived['state']['tick'],previous=archived['state']['previous'],primary_config=archived['state']['controller'])
+  super().__init__(m,d,xml,cal,tick=archived['state']['tick'],previous=archived['state']['previous'],primary_config=archived['state']['controller'],secondary_enabled=False)
   del self.ref
   for key in ('controller','locals','smoothers','previous','tick','time_origin','last_motion_epoch','read_counts'):
    setattr(self,key,copy.deepcopy(archived['state'][key]))

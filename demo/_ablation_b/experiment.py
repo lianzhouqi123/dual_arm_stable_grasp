@@ -351,10 +351,14 @@ def _patched_physics(environment, run_end):
 
 
 def _run_one(ablation: str, mode: str, phase: str, root: Path, *, max_steps: int | None,
-             headless: bool) -> tuple[dict, list[dict]]:
+             headless: bool, stop_tick: int | None = None) -> tuple[dict, list[dict]]:
     params, calibration, rbf, well = _configure_for_run(ablation)
     stage_only = mode == "phase"
     run_begin, run_end = _phase_window(phase) if stage_only else (0, round(base.SIM_DURATION_S / base.CONTROL_DT))
+    if stop_tick is not None:
+        if stage_only or not base.ACTIVE_START_TICK < stop_tick <= run_end:
+            raise ValueError('Invalid full-task stop tick')
+        run_end=stop_tick
     control_begin = max(base.ACTIVE_START_TICK, run_begin)
     environment = {"env": None, "steps": 0, "global_index": run_begin, "pre_rows": []}
     output = root / ("phase_runs" if stage_only else "full") / f"{ablation}_{phase if stage_only else 'full36'}"

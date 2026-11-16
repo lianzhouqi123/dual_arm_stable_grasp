@@ -2,6 +2,7 @@
 import csv
 import numpy as np
 from scipy.spatial.transform import Rotation
+from analysis.payload_com_metrics import com_tracking
 from .common import *
 
 FIELDS=['phase','method','position_rms_mm','position_peak_mm','orientation_rms_deg','internal_force_rms_N','internal_moment_rms_Nm','torque_rate_rms_Nm_s']
@@ -18,6 +19,9 @@ def angle_error(z):
  actual=Rotation.from_quat(z['object_pose'][:,[4,5,6,3]])
  desired=Rotation.from_quat(z['desired_pose'][:,[4,5,6,3]])
  return (desired*actual.inv()).magnitude()
+
+def position_tracking(z):
+ return com_tracking(z['object_pose'],z['desired_pose'],actual_com_world=z['evaluation_payload_COM_world'])
 
 def grasp_geometry(z):
  R=z['evaluation_payload_rotation_world'];com=z['evaluation_payload_COM_world']
@@ -52,7 +56,7 @@ def rates(z):
 
 def phase_metrics(z,g,internal=None):
  if internal is None:internal,_=internal_reconstruction(z)
- pos=1000*np.linalg.norm(z['object_pose'][:,:3]-z['desired_pose'][:,:3],axis=1)
+ pos=position_tracking(z)['error_norm_mm']
  rot=np.rad2deg(angle_error(z));rate=rates(z);tau=z['actual_applied_torque']
  main=[];per=[];cost=[];safety=[]
  for phase,(lo,hi) in WINDOWS.items():
@@ -142,11 +146,12 @@ def postprocess(out):
    applied_rate_vs_legacy_max_Nm_s=float(np.max(abs(rates(z)[1:]-z['applied_rate'][1:]))),
    torque_reconstruction_max_Nm=float(np.max(abs(z['torque_reconstruction_error']))),
    command_reconstruction_max=float(np.max(abs(z['command_reconstruction_error']))))
-  pos=1000*np.linalg.norm(z['object_pose'][:,:3]-z['desired_pose'][:,:3],axis=1)
+  tracking=position_tracking(z);pos=tracking['error_norm_mm']
   for phase,(lo,hi) in WINDOWS.items():
    mask=(z['global_index']>=lo)&(z['global_index']<hi)
    figurecurves[phase][g+'_time']=z['time'][mask];figurecurves[phase][g+'_position_error_mm']=pos[mask]
    figurecurves[phase][g+'_global_index']=z['global_index'][mask]
+   figurecurves[phase][g+'_position_error_COM_world_m']=tracking['error_world_m'][mask]
   del z
  allrows['main'].sort(key=lambda r:(list(WINDOWS).index(r['phase']),list(GROUPS).index(r['method'])))
  csvwrite(out/'ablation_phase_metrics.csv',[{k:r.get(k) if k in ('phase','method') or r.get('complete_window') else None for k in FIELDS} for r in allrows['main']],FIELDS)

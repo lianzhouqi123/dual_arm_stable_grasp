@@ -1,0 +1,9 @@
+{
+  "run_name": "circle_with_noise",
+  "data_directory": "/tmp/comla_demo_scenario_check/circle_with_noise",
+  "generated_from_current_run": true,
+  "completed": true,
+  "physical_steps": 25000,
+  "closed_loop_samples": 16500,
+  "timeseries_sha256": "ab380553a466f1a33c92b5f82d63f022e50ace3731f891b9738f4664bd314b37"
+}
