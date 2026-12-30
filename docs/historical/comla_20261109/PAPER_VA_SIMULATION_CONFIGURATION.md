@@ -92,11 +92,11 @@ H(z)=\frac{0.0009446918438401507+0.0018893836876803015z^{-1}
 
 | 内容 | 直接依据 |
 |---|---|
-| 软件环境 | [config/environment.json](results/circle_with_noise_20261108/comparison/config/environment.json) |
-| 25 s 时窗及种子 | [EXPERIMENT_CONFIGURATION.json](results/circle_with_noise_20261108/comparison/EXPERIMENT_CONFIGURATION.json) |
-| 圆轨迹、锚点与输入映射 | [冻结 local_fullband_plant.py](results/circle_with_noise_20261108/comparison/source_snapshot/developsuit/runtime/local_fullband_plant.py)，`_tracking_offsets`、`_build_task_schedule`、`_apply_frozen_plant_protocol` |
-| 噪声缩放、预热及随机流 | [冻结 base_disturbance.py](results/circle_with_noise_20261108/comparison/source_snapshot/developsuit/utils/base_disturbance.py)，`filtered_white_noise` |
-| 滤波系数及实际输入统计 | [audit/disturbance_generation.json](results/circle_with_noise_20261108/comparison/audit/disturbance_generation.json) |
+| 软件环境 | [config/environment.json](../../../results/circle_with_noise_20261108/comparison/config/environment.json) |
+| 25 s 时窗及种子 | [EXPERIMENT_CONFIGURATION.json](../../../results/circle_with_noise_20261108/comparison/EXPERIMENT_CONFIGURATION.json) |
+| 圆轨迹、锚点与输入映射 | [冻结 local_fullband_plant.py](../../../results/circle_with_noise_20261108/comparison/source_snapshot/developsuit/runtime/local_fullband_plant.py)，`_tracking_offsets`、`_build_task_schedule`、`_apply_frozen_plant_protocol` |
+| 噪声缩放、预热及随机流 | [冻结 base_disturbance.py](../../../results/circle_with_noise_20261108/comparison/source_snapshot/developsuit/utils/base_disturbance.py)，`filtered_white_noise` |
+| 滤波系数及实际输入统计 | [audit/disturbance_generation.json](../../../results/circle_with_noise_20261108/comparison/audit/disturbance_generation.json) |
 
 2026-11-10 已在 `mujoco_warp_rl` 环境完成核验：按冻结生成器重建的白噪声、预热滤波状态、滤波结果及最终扰动，与归档两基座各 8,000 个六轴样本逐元素完全一致；式 (80) 的 COM 轨迹、固定姿态和时间索引与 B0、Liu、Carriero 三组 task schedule 一致（位置核验绝对容差 \(10^{-14}\,\mathrm m\)）。本次核验只生成参考信号并读取归档，未加载 MuJoCo 或执行物理积分。
 

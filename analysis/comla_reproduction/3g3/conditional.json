@@ -1,0 +1,297 @@
+{
+  "time": 1798388278.0219705,
+  "parameters": {
+    "P0": {
+      "p": 0.9722950887688491,
+      "beta": 0.018,
+      "lambda7": {
+        "P0": 0.0,
+        "P05": 0.5,
+        "P1": 1.0,
+        "A0": 0.0
+      },
+      "memory": [
+        "P0",
+        "P05",
+        "P1"
+      ],
+      "alpha": [
+        12,
+        8,
+        8,
+        3,
+        3,
+        3
+      ],
+      "k0": 0.2331273982527773,
+      "M": [
+        27.0,
+        7.0,
+        2.2,
+        0.27,
+        0.65,
+        0.42
+      ],
+      "D": [
+        900.0,
+        230.0,
+        75.0,
+        9.0,
+        21.0,
+        14.0
+      ],
+      "K": [
+        21000.0,
+        5500.0,
+        1800.0,
+        210.0,
+        510.0,
+        340.0
+      ],
+      "limits": {
+        "F": 0.5,
+        "P": 1,
+        "R": 1,
+        "rate": 1.05,
+        "Tr": 1,
+        "W": 1,
+        "HF": 1.1,
+        "M": 1
+      },
+      "tags": [
+        "11",
+        "00",
+        "s26",
+        "s28",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "D111",
+        "D100",
+        "D211",
+        "D200",
+        "D311",
+        "D300",
+        "D411",
+        "D400",
+        "D511",
+        "D500",
+        "D611",
+        "D600",
+        "D711",
+        "D700",
+        "G1_11",
+        "G1_00",
+        "G2_11",
+        "G2_00",
+        "G3_11",
+        "G3_00",
+        "G4_11",
+        "G4_00"
+      ],
+      "window": [
+        17,
+        25
+      ],
+      "env": [
+        "/home/pc/miniforge3/envs/mujoco_warp_rl_v2611/bin/python",
+        "3.11.0",
+        "4.1.0",
+        "2.4.6",
+        "1.16.3"
+      ],
+      "prior": {
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/codex_report/phase3f2_c25_01/configuration.json": "ae54322651cf8bea7250bc1af031208afb9fe75b6691ccbb9157c0bc97c49a2c",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/codex_report/phase3g1_c25_01/configuration.json": "b9e5ea041114e1297b0e2664af932a22c584034d1b2fc5baebcc761522deb19a",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/codex_report/phase3f2_c25_01/worker5.py": "04e4b8b54f84ac45c242a04d09a245264ee0c80394b6957827750ac74e5f6cda",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/codex_report/phase3g1_c25_01/worker6.py": "cbe7083e300b62f4be6a6519c7b81db2b3b74e21156446d60285d8a22d4581b8",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/codex_report/phase3g1_c25_01/adapter.py": "9fb84a54e9be9ff2343d3864cc041131aa518354d9ec9472eb26f6b4efe8bb9e",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_11.py": "25dca68449e54ac8828ae32a1ce5a43f7a46f987d93f6b94c1a9228cb69c6ace",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_00.py": "25dca68449e54ac8828ae32a1ce5a43f7a46f987d93f6b94c1a9228cb69c6ace",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_s26.py": "25dca68449e54ac8828ae32a1ce5a43f7a46f987d93f6b94c1a9228cb69c6ace",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_s28.py": "25dca68449e54ac8828ae32a1ce5a43f7a46f987d93f6b94c1a9228cb69c6ace",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_h1.py": "724776bf23368f500b498da435ca53e3d13b90c693f5e97be3a9cf1a975d73f9",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_h2.py": "3408befae0f42a31137aebaf28da5facbd1b0d9962a6d90ae96badf3f4bdde99",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_h3.py": "d3070e25d1cf54171ec6e591da57569c44a6722e73ccd776c7dab51a72978245",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_h4.py": "5fccac8e2893043276ccc1e96075874abb7738dcd8e6ec1245b4882033377669",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_h5.py": "496cc1e1f11add0f4f7e03d405383a1b7e579b5af1fe767a313062e7e76096ce",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D111.py": "8e3375a3b3a6bb1822efb87bc75e6dfa43df1c3db492667aaa087e656808ae58",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D100.py": "7e41d8330fcf6f46f7b921e49c65c77c84e8a23172619bbe42dd98640267fee8",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D211.py": "dd06f07ad2bfbd3b8deffa9808292bcdfa730aeb463780b1a6a83d22d62759f6",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D200.py": "bcd51350bb84dc44fe2f7fdbbb094a07b4c1268fed811e9e1b2e899e9b9f0bf7",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D311.py": "a39a47ef721d5785975e9a7f95362abc097ee519de46f1cec8dedf9b9ca3de6d",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D300.py": "a3aa7ae76e91cdc7a9dcb6e6249d3eda6f4f68c80ab2e5c2d0f606e3e4e29bec",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D411.py": "2ba7b51287558b32cbe25871cf1e3b56b71ae0c842b568f18856d38255df6ae6",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D400.py": "8445eb813a8057aa880f7c4eedb1673834a46211a6d2b014a22599ca3629daf8",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D511.py": "38da4fbd9e47c618e41dfa89b3add591065f8b78365f38663aa611938fd06847",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D500.py": "d2f70127d00e66ee0fb0c5487f09af20125bec68e63c39aa3deea92a6b8f240c",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D611.py": "706bfec8e02685353824f973ccb5afe78b220823d2023c78bae752a30a27a057",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D600.py": "d093b3d1fd772441cd1024a2b821ea2871694f3233a67d4790489f73de6b72c5",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D711.py": "87bbd9d800c241cee93db4144cdf0e5564b871ecde510d42607fb531edaaec6b",
+        "/home/pc/vscode_projects_ywz/dual_arm_stable_grasp/results/comla_phase3e1_causal/c25_01/C/V23_D700.py": "adb317521660bdb4552c06e860ab853641f6f72d9a1cd172b656560883812b2c"
+      }
+    },
+    "mode": {
+      "L": [
+        "smooth"
+      ],
+      "R": [
+        "smooth",
+        "rotate"
+      ]
+    },
+    "h": 0.001,
+    "alpha": 0.45,
+    "p1": 0.9906194960589274,
+    "p2": 0.9100572406760248,
+    "betaR": 0.06,
+    "damping": 0.03,
+    "com": [
+      0.02,
+      0,
+      0.008
+    ],
+    "mass": 0.25,
+    "I": 0.02,
+    "matrix": [
+      [
+        "L",
+        "G4_11"
+      ],
+      [
+        "L",
+        "G4_00"
+      ],
+      [
+        "L",
+        "D211"
+      ],
+      [
+        "L",
+        "D200"
+      ],
+      [
+        "R",
+        "G4_11"
+      ],
+      [
+        "R",
+        "G4_00"
+      ],
+      [
+        "R",
+        "D211"
+      ],
+      [
+        "R",
+        "D200"
+      ]
+    ],
+    "window": [
+      17,
+      25
+    ],
+    "limits": {
+      "P": 1,
+      "R": 1,
+      "W": 1,
+      "M": 1,
+      "Tr_dual": 1,
+      "rate": 1.05,
+      "HF": 1.1
+    },
+    "eta_reference": 0.6441162608158889
+  },
+  "tests": {
+    "random": 2.0079424234431542e-14,
+    "cancel": 1.1834977442504169e-13,
+    "L": 4.440892098500626e-16,
+    "Lfreq": 3.510833468576701e-16,
+    "K": 9.353628982466944e-15,
+    "Kfreq": 3.072781656440153e-14,
+    "LK": 1.840194663316197e-14,
+    "LKfreq": 1.5898417213756934e-13,
+    "S": 1.170175067954915e-13,
+    "Sfreq": 3.9011613105498616e-13,
+    "k": 0.6089304177346305,
+    "crit": 1.6422237596870979,
+    "peakHz": 4.725711875889885,
+    "open": [
+      1.0,
+      -2.350676736734952,
+      1.75682497667399,
+      -0.4056842003144678
+    ],
+    "roots": [
+      "(0.9812832219036616+0.02124347059034563j)",
+      "(0.9812832219036616-0.02124347059034563j)",
+      "(0.4211102929276284+0j)"
+    ],
+    "maxRoot": 0.9815131413447065,
+    "switches": true
+  },
+  "hashes": {
+    "results/comla_phase3g3_rotation/c25_01/cache/L_G4_11.npz": "e52870ac724ba01272dfed3330ba16018aa57e297210f9d2858301f69d04e758",
+    "results/comla_phase3g3_rotation/c25_01/cache/L_G4_00.npz": "8ddf13bfe6389b6a60ebbb4a34f2d33ef8b69fba56b74915a33f4253e62834c2",
+    "results/comla_phase3g3_rotation/c25_01/cache/L_D211.npz": "e7987a2a179203e9e95a918176c9fa939a4e67eae413e8e1a655964e932ec8a6",
+    "results/comla_phase3g3_rotation/c25_01/cache/L_D200.npz": "43e7ace6135d387ff496c83a2a03331c6afe7180317ae576018768627f8c6ac6",
+    "rotation8.py": "d5ff81e19bb3b07ac764d43b2a8b3d5407630e1eff3fb8aa2310054e44d70e4e",
+    "worker8.py": "c98fd1d43daee67512f788b5e6d843e273141cfdda0ff01ff7f45886680a4d2a",
+    "run8.py": "7a2974d54e42a729bd29fefc64f9ee9d6891298cda176425e61d938c673964ea",
+    "common8.py": "34a829a2ed30c90bb4f203d32e782f28b3a2ad89b9beae1ffa5f6e0b241614bc",
+    "tests8.py": "1d5eadf5cd027d08129d853253b713987c5591f779af066eac54f2d04c92ef42",
+    "freeze8.py": "5300b0699feb34da4db90ce1a1837d6afebb9541cfc0b927cfc9b3235c31e6b2",
+    "env.sh": "d202258ad745b7675de0f7b6cd08189377e3ffbf2b91454915739546dd1c4ca5",
+    "codex_report/phase3g2_c25_01/dynamic7.py": "21219bd31babc58e0f0838c7d743da5d2f7df844cb3eb5f8ba5b406411c01d5a",
+    "codex_report/phase3g2_c25_01/metrics.csv": "54f88afb09221e30b3192858df7a7fe97b2bc7ceea51c8f402f180e415b101ee",
+    "codex_report/phase3g1_c25_01/adapter.py": "9fb84a54e9be9ff2343d3864cc041131aa518354d9ec9472eb26f6b4efe8bb9e",
+    "codex_report/phase3g1_c25_01/worker6.py": "cbe7083e300b62f4be6a6519c7b81db2b3b74e21156446d60285d8a22d4581b8",
+    "codex_report/phase3f2_c25_01/worker5.py": "04e4b8b54f84ac45c242a04d09a245264ee0c80394b6957827750ac74e5f6cda",
+    "results/comla_phase3e1_causal/c25_01/C/V23_D211.py": "dd06f07ad2bfbd3b8deffa9808292bcdfa730aeb463780b1a6a83d22d62759f6",
+    "results/comla_phase3e1_causal/c25_01/C/V23_D200.py": "bcd51350bb84dc44fe2f7fdbbb094a07b4c1268fed811e9e1b2e899e9b9f0bf7",
+    "codex_report/phase3e1_c25_01/gain.py": "948ff62b716a725ebd6fdd53f17b4c08c11121d99b60b4e6550dcb4d74a529b0"
+  },
+  "prediction": [
+    {
+      "case": "G4",
+      "base": "L",
+      "R": 0.12540549566876424,
+      "RB": 0.10563738722367351,
+      "gap": 0.004567280764484108,
+      "main": 0.09469200602376715,
+      "mainGain": 0.5888721407394085,
+      "other": 0.08217082732905266,
+      "otherGain": 1.0,
+      "high": 0.0028138008426867415,
+      "highGain": 1.0458299045653217,
+      "needZ": 0.7435204390624681,
+      "needXYZ": 0.29954822953311666,
+      "bound": 0.09934811429627158,
+      "budget": 0.0062892729274019316,
+      "periodic": 0.08650790429774054,
+      "causal": 0.0864329666902579
+    },
+    {
+      "case": "D211",
+      "base": "L",
+      "R": 1.0838157566847064,
+      "RB": 1.109678063658849,
+      "gap": -0.05672881052760981,
+      "main": 0.19220408662050098,
+      "mainGain": 0.5888721407394085,
+      "other": 1.0666007848510786,
+      "otherGain": 1.0,
+      "high": 0.008772073841783608,
+      "highGain": 1.0458299045653217,
+      "needZ": 0.0,
+      "needXYZ": 0.0,
+      "bound": 1.0726285157705642,
+      "budget": 0.03704954788828485,
+      "periodic": 1.0106121545446465,
+      "causal": 1.0108108147142194
+    }
+  ],
+  "assumptions": "一拍单位返回、标量可交换，周期矩形窗或接管零态；HF 分带界限周期固定历史，完整重放逐支首拍直通。均不限制新物理闭环。"
+}

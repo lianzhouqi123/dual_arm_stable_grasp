@@ -1,0 +1,75 @@
+{
+  "experiment": "ABLATION_B0_B3_G2G5_PAPER_V3",
+  "groups": {
+    "B0": [
+      true,
+      true
+    ],
+    "B1": [
+      false,
+      false
+    ],
+    "B2": [
+      true,
+      false
+    ],
+    "B3": [
+      false,
+      true
+    ]
+  },
+  "windows": {
+    "CircleWithNoise": [
+      17000,
+      25000
+    ]
+  },
+  "physics_dt": 0.001,
+  "local_control_dt": 0.001,
+  "primary_communication_dt": 0.01,
+  "simulation_duration": 25.0,
+  "scenario": "circle_with_noise",
+  "from_zero": true,
+  "baseline_reuse": false,
+  "task": {
+    "experiment": "ABLATION_B0_B3_G2G5_PAPER_V3",
+    "white_noise_cutoff_hz": 10.0,
+    "white_noise_seed": 20261025,
+    "initialization_seed": 20261027,
+    "white_noise_translation_std_mm": 10.0,
+    "white_noise_rotation_std_rad": [
+      0.004,
+      0.004,
+      0.005
+    ],
+    "white_noise_ramp_s": 0.5,
+    "white_noise_clip_sigma": 3.0,
+    "limit_policy": {
+      "mode": "MONITOR_ONLY",
+      "torque_reference_Nm": 80.0
+    },
+    "dt_s": 0.001,
+    "duration_s": 25.0,
+    "from_zero": true,
+    "historical_trajectory_reuse": false,
+    "scenario": "circle_with_noise",
+    "stop_tick": 25000,
+    "disturbance_window_ticks": [
+      17000,
+      25000
+    ],
+    "phase_windows": {
+      "CircleWithNoise": [
+        17000,
+        25000
+      ]
+    }
+  },
+  "disturbance_definition": "EXACT original 5.3 causal 2nd order Butterworth, impulse-energy stationary calibration, 2000-sample independent warmup, no extra finite-realization calibration",
+  "monitor_policy": "Current comparison MONITOR_ONLY whitelist; numerical failures remain fatal",
+  "monitor_policy_sha256": "a7d006ecee92ea4c1ae88f97ca263b19693e458478f1778297ddbbfd21180bfd",
+  "reference": null,
+  "metric_normalization": "per-arm sqrt(mean across samples and arms of squared 3D force/moment norms)",
+  "torque_rate": "actual actuator_force finite difference; include pre-window previous sample",
+  "physical_internal": "frozen current-state G, previous completed causal Observer packet, payload rotation axes; moments at individual EEF; no new timing or projection law"
+}

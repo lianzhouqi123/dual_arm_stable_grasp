@@ -1,0 +1,296 @@
+from branch import *
+import numpy as np, mujoco as mj, pickle, random, hashlib, shutil, time
+from demo._ablation_paper_v3 import run as paper
+from demo._shared.experiment_scenarios import (
+    noise_kwargs,
+    mount_schedule,
+    plan_from_config,
+)
+
+name = sys.argv[1]
+W=Path(os.environ['R3'])/'C'
+job=__JOB__
+g = job["group"]
+c = job["case"]
+src = P / "original"
+out = W / name
+if (out / "done").exists():
+    sys.exit()
+if out.exists():
+    out.rename(W / (name + ".failed." + str(time.time_ns())))
+out.mkdir()
+for k in ["configs", "frozen_policy", "source_snapshot", "SOURCE_SNAPSHOT_SHA256.json"]:
+    (out / k).symlink_to(src / k)
+for k in ["raw", "full", "disturbance", "logs", "audit"]:
+    (out / k).mkdir()
+cfg = paper.read(src / "EXPERIMENT_CONFIGURATION.json")
+cfg["white_noise_seed"] = job["seed"]
+paper.write(out / "EXPERIMENT_CONFIGURATION.json", cfg)
+run = paper.frozen_backend(out)
+from developsuit.utils.base_disturbance import filtered_white_noise
+
+z = filtered_white_noise(**noise_kwargs(cfg))
+mount = mount_schedule(z, plan_from_config(cfg))
+digest = lambda x: hashlib.sha256(x.tobytes()).hexdigest()
+full = digest(mount)
+if c in ("10", "01", "00"):
+    for i in range(2):
+        if c[i] == "0":
+            mount[:, i] = 0
+paper.write(
+    out / "input.json",
+    dict(full=full, applied=digest(mount), raw=digest(z["raw_white"])),
+)
+np.savez(out / "disturbance/matched_disturbance.npz", **z, mount_reference=mount)
+build = run.base._build_schedule
+
+
+def schedule(anchor):
+    s, d = build(anchor)
+    assert digest(s["mount_reference"]) == full
+    s["mount_reference"] = mount.copy()
+    return s, d
+
+
+run.base._build_schedule = schedule
+paper.frozen_backend = lambda folder: run
+from interface import Local
+import pre
+pre.install(run.base.frozen,js(h/'configuration.json')['taskAnchor'])
+frozen = run.base.frozen
+pre = frozen._run_precontroller_from_zero
+
+
+def pregrasp(*args, **kwargs):
+    result = pre(*args, **kwargs)
+    env = result[-1]
+    m = env.model
+    assert abs(env.data.time - 8.5) < 1e-9
+    a = np.array(js(C / "setup.json")["arm_dofs"])
+    b = m.dof_bodyid[a]
+    assert len(set(b)) == 12 and all(m.body(int(i)).name.startswith("Link") for i in b)
+    if "_" in name:
+        m.dof_damping[a] *= np.repeat(job["damping"], 6)
+        m.dof_frictionloss[a] *= job["friction"]
+        ratio = np.repeat(job["mass"], 6)
+        m.body_mass[b] *= ratio
+        m.body_inertia[b] *= ratio[:, None]
+        mj.mj_setConst(m, mj.MjData(m))
+        env.perturbed_plant_hash = frozen._plant_parameter_hash(m)
+    paper.write(
+        out / "physical.json",
+        dict(
+            job=job,
+            body=b,
+            dofs=a,
+            original=env.nominal_plant_hash,
+            plant=env.perturbed_plant_hash,
+            mass=m.body_mass,
+            inertia=m.body_inertia,
+            com=m.body_ipos,
+            damping=m.dof_damping,
+            friction=m.dof_frictionloss,
+            armature=m.dof_armature,
+            subtree=m.body_subtreemass,
+            invweight=m.dof_invweight0,
+        ),
+    )
+    return result
+
+
+frozen._run_precontroller_from_zero = pregrasp
+
+arrays = {}
+tmp = {}
+import inspect,textwrap
+from developsuit.controllers.local_fullband_admittance_fast import FastFullBandAdmittanceController as Runtime
+def extra(base,nodes,outputs,poses,J,grasps):
+    global controller
+    tmp['baseReq']=base.copy()
+    if name.startswith('B3'):
+        tmp['additional']=np.zeros(12)
+        return base
+    if controller is None:
+        from gain import Feedback
+        controller=Feedback(name.split('_')[0],np.array(grasps))
+    fd=np.array([o['static_contact']+o['u_P']/np.sqrt(2.) for o in outputs])
+    tmp.update(controller.tick(np.array([n.last['residual'] for n in nodes]),fd,poses,np.array(J)))
+    return base+tmp['additional']
+controller=None
+def inject(fn,before,line):
+    s=textwrap.dedent(inspect.getsource(fn))
+    assert s.count(before)==1
+    env=fn.__globals__
+    env.update(extra=extra,tmp=tmp)
+    path=out/(fn.__name__+".py")
+    path.write_text(s.replace(before,line+before))
+    exec(compile(path.read_text(),str(path),"exec"),env)
+    return env[fn.__name__]
+Runtime.step=inject(Runtime.step,'if a4 and not np.isfinite(applied)',"applied=extra(applied,self.hf_nodes,outputs,poses,jacobians,self.calibration['grasps'])\n    ")
+paper.worker=inject(paper.worker,'row.update(qpos=q,','reconstructed=reconstructed+tmp["additional"]\n  ')
+
+monitor=[]
+native = mj.mj_step
+
+
+def step(m, d, *a, **kw):
+    native(m, d, *a, **kw)
+    if d.time < 8.5005:
+        return
+    for k in "qacc ctrl actuator_force qfrc_actuator qfrc_constraint qfrc_bias qfrc_passive qfrc_applied xfrc_applied".split():
+        tmp[k] = getattr(d, k).copy()
+    for i, e in enumerate(eq):
+        mask = (d.efc_type == 0) & (d.efc_id == e)
+        force = np.zeros(m.nv)
+        mj.mj_mulJacTVec(m, d, force, np.where(mask, d.efc_force, 0.0))
+        tmp["weld" + str(i)] = force
+        for k in ["efc_pos", "efc_vel"]:
+            tmp[k + str(i)] = getattr(d, k)[mask]
+    tmp["ncon"] = d.ncon
+    mass = np.empty((m.nv, m.nv))
+    mj.mj_fullM(m, d, mass)
+    # no mass archive
+
+
+mj.mj_step = step
+attach = run.legacy._attach
+
+
+def collect(r, *a):
+    global eq
+    result = attach(r, *a)
+    assert r.a4_enabled and not r.force_reference_enabled and r.eef_feedback_enabled
+    info=Local(r)
+    Runtime.step.__globals__['frozen']._local_measurements=info.current
+    r.wrench_estimator.estimate=info.estimate
+    r.info=info
+    paper.write(out/'nominal.json',dict(pin=r.bias.nominal_parameter_hash_sha256,observer=r.wrench_estimator.model_hash,config=vars(r.controller.v3)))
+    eq = r.setup["equality_ids"]
+    mj.mj_saveModel(r.model, str(out / "plant.mjb"), None)
+    paper.write(
+        out / "setup.json",
+        {
+            k: r.setup[k]
+            for k in [
+                "arm_dofs",
+                "mount_dofs",
+                "site_ids",
+                "object_body",
+                "arm_actuators",
+                "equality_ids",
+                "mount_stiffness",
+            ]
+        }
+        | dict(
+            roots=r.bias.root_ids,
+            grasps=r.calibration["grasps"],
+            paths={
+                k: v.__file__
+                for k, v in list(sys.modules.items())
+                if k.startswith("developsuit") and getattr(v, "__file__", None)
+            },
+        ),
+    )
+    with open(out / "local.pkl", "wb") as f:
+        pickle.dump(([l.config for l in r.locals], r.hf_nodes[0].parameters), f)
+    local = r.controller.local
+
+    def primary(**kw):
+        res = local(**kw)
+        i = str(kw["arm"])
+        ev = kw["arm_evaluation"]
+        for k, v in dict(
+            pairPose=kw["paired_eef_poses_world"],
+            pairV=kw["paired_eef_twists_world"],
+            Gest=kw["estimate"].grasp_blocks_est,
+            Mnom=ev.mass_qq,
+            static=res["static_contact"],
+            u=res["u_P"],
+            **res["v3_probe"],
+        ).items():
+            if isinstance(v, np.ndarray):
+                tmp[k + i] = v.copy()
+        return res
+
+    r.controller.local = primary
+    for i, l in enumerate(r.locals):
+
+        def propose(_l=l, _i=str(i), _fn=l.propose, **kw):
+            v = _fn(**kw)
+            for k, x in {**kw, **v}.items():
+                if isinstance(x, np.ndarray) and k != "psi":
+                    tmp[k + _i] = x.copy()
+            for k, w in _l.weights.items():
+                tmp["rbf" + k + _i] = w.T @ v["blocks"][k]
+            tmp["WM" + _i] = _l.weights["M"].copy()
+            return v
+
+        l.propose = propose
+    return result
+
+
+run.legacy._attach = collect
+sample = run.base._sample
+
+
+def record(r, w):
+    j = r.offset
+    if j in (0, 8500, 16499):
+        paper.write(
+            out / f"rng{j}.json",
+            dict(
+                rng=hashlib.sha256(
+                    pickle.dumps((random.getstate(), np.random.get_state()))
+                ).hexdigest(),
+                weights=[
+                    {k: digest(x) for k, x in l.weights.items()} for l in r.locals
+                ],
+            ),
+        )
+    tmp.clear()
+    packets=r.measurement_adapter.last_packets
+    tmp['local_input']=np.array([np.r_[p.pose,p.twist,p.q,p.dq] for p in packets])
+    tmp['sample_available_time']=np.array([p.sample_available_time for p in packets])
+    row = sample(r, w)
+    tmp['current_input']=np.array([np.r_[p.pose,p.twist,p.q,p.dq] for p in r.info.now])
+    if j:assert np.max(abs(tmp['local_input']-arrays['current_input'][j-1]))<1e-11
+    tmp['estimatedA']=r.info.acc
+    tmp['trueA']=np.empty_like(r.info.acc)
+    for i,ids in enumerate(r.measurement_adapter.subtree_ids):
+        for b,body in enumerate(ids):mj.mj_objectAcceleration(r.model,r.data,mj.mjtObj.mjOBJ_BODY,body,tmp['trueA'][i,b],0)
+    tmp['truePose']=r.data.site_xpos[r.setup['site_ids']].copy()
+    tmp['projection']=np.array([list(l.projection_count.values()) for l in r.locals])
+    tmp['updates']=np.array([l.update_count for l in r.locals])
+    assert np.all(tmp['updates']==j+1)
+    arm=np.ravel(r.setup['arm_dofs'])
+    v=np.r_[mx(r.data.qvel[arm]),mx(tmp['qacc'][arm]),mx(row['tau_applied']),mx(row['applied_rate']),mx(row['hf_x']),mx(row['hf_v']),mx(row['F_contact']),mx(row['F_I_phys']),mx(tmp['efc_pos0']),mx(tmp['efc_pos1']),mx(tmp['weld0']),mx(tmp['weld1']),max(np.linalg.norm(x) for l in r.locals for x in l.weights.values()),tmp['projection'].sum()]
+    if not np.isfinite(v).all():raise FloatingPointError(j)
+    monitor.append(v)
+    if j in [0,99,999,5999,8499,8500,8599,8999,9499,10499,12499,14499,16499]:
+        hist=np.asarray(monitor[-500:])
+        with (out/'monitor.jsonl').open('a') as f:f.write(json.dumps(dict(tick=j+8500,peak=hist.max(0).tolist(),rate_diff=float(np.std(np.diff(hist[:,3]))) if j else 0))+'\n')
+    if j == 0:
+        print({k: np.shape(v) for k, v in tmp.items()}, flush=True)
+    for k, v in tmp.items():
+        if k.startswith(('WM','Mnom','qfrc','rbf')):continue
+        if j == 0:
+            arrays[k] = np.lib.format.open_memmap(
+                out / (k + ".npy"),
+                mode="w+",
+                dtype=np.asarray(v).dtype,
+                shape=(16500, *np.shape(v)),
+            )
+        arrays[k][j] = v
+    if j == 16499:
+        packets = r.measurement_adapter.last_packets
+        with open(out / "last.pkl", "wb") as f:
+            pickle.dump(packets, f)
+    return row
+
+
+run.base._sample = record
+status = paper.worker(out, g)
+assert status["formal_completed"]
+for x in arrays.values():
+    x.flush()
+(out / "done").touch()

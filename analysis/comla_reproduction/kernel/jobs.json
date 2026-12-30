@@ -1,0 +1,288 @@
+{
+  "00": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025
+  },
+  "11": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025
+  },
+  "D100": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      0.5,
+      0.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D111": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      0.5,
+      0.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D200": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      2,
+      2
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D211": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      2,
+      2
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D300": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      0.5,
+      1.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D311": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      0.5,
+      1.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D400": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      1.5,
+      0.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D411": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      1.5,
+      0.5
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "D500": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 2
+  },
+  "D511": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 2
+  },
+  "D600": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      0.8,
+      0.8
+    ],
+    "friction": 1
+  },
+  "D611": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      0.8,
+      0.8
+    ],
+    "friction": 1
+  },
+  "D700": {
+    "group": "B3",
+    "case": "00",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1.2,
+      1.2
+    ],
+    "friction": 1
+  },
+  "D711": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261025,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1.2,
+      1.2
+    ],
+    "friction": 1
+  },
+  "h1": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20261231,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "h2": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20270101,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "h3": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20270102,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "h4": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20270103,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "h5": {
+    "group": "B3",
+    "case": "11",
+    "seed": 20270104,
+    "damping": [
+      1,
+      1
+    ],
+    "mass": [
+      1,
+      1
+    ],
+    "friction": 1
+  },
+  "s26": {
+    "group": "B3",
+    "case": "s26",
+    "seed": 20261026
+  },
+  "s28": {
+    "group": "B3",
+    "case": "s28",
+    "seed": 20261028
+  }
+}
