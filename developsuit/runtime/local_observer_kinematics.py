@@ -17,7 +17,7 @@ class LocalCausalReconstruction:
     freejoint translation is world expressed; rotation is body expressed.
     Only kinematics/comPos/comVel/rne are run. There are no welds or payload.
     """
-    def __init__(self, nominal_model, arm_root, distal_ids, dt=.001):
+    def __init__(self, nominal_model, arm_root, distal_ids, dt=.001, *, free_root=True):
         src = nominal_model
         xml = ET.Element('mujoco', model='local_observer_arm')
         ET.SubElement(xml, 'compiler', angle='radian', balanceinertia='true')
@@ -26,7 +26,7 @@ class LocalCausalReconstruction:
         self.original_ids = []
         def add(parent, body_id):
             self.original_ids.append(body_id)
-            root = body_id == arm_root
+            root = free_root and body_id == arm_root
             body = ET.SubElement(parent, 'body', name=str(src.body(body_id).name),
                 pos=_vec(np.zeros(3) if root else src.body_pos[body_id]),
                 quat=_vec([1,0,0,0] if root else src.body_quat[body_id]))

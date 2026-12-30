@@ -411,7 +411,9 @@ class FastFullBandAdmittanceController:
         geometry = self.kinematic_snapshot() if a4 else data
         for cache in self._arm_caches:
             cache.begin_tick()
-        poses, twists, jacobians, _ = frozen._local_measurements(
+        observer = getattr(self, 'causal_observer', None)
+        measure = observer.current if observer is not None else frozen._local_measurements
+        poses, twists, jacobians, _ = measure(
             dict(setup, data=geometry), self.bias)
         nominal_bias = self.bias.evaluate(geometry)
         evaluations = []
@@ -437,7 +439,7 @@ class FastFullBandAdmittanceController:
             if not (np.all(abs(ages-frozen.CONTROL_DT) < 1e-9) or
                     (tick == 0 and np.all(abs(ages) < 1e-9))):
                 raise RuntimeError('STALE_MEASUREMENT_PHASE')
-        contacts = self.wrench_estimator.estimate(local_measurements)
+        contacts = (observer or self.wrench_estimator).estimate(local_measurements)
         if tick % frozen.COMM_PERIOD_TICKS == 0:
             self._publish(poses, twists)
         outputs, tau_p, tau_d = [], [], []
@@ -561,6 +563,11 @@ class FastFullBandAdmittanceController:
                 base_twist=np.r_[rotation@base[:3], rotation@base[3:]],
                 gravity=rotation@np.asarray(model.opt.gravity)))
         applied = applied+np.concatenate([p['tau_E'] for p in proposals])
+        feedback = getattr(self, 'p0_feedback', None)
+        if feedback is not None:
+            p0 = feedback.tick(np.array([node.last['residual'] for node in self.hf_nodes]),
+                               poses, jacobians)
+            applied = applied + p0['p0_torque']
         if a4 and not np.isfinite(applied).all():
             self.safety['finite'] = False
             raise RuntimeError('NONFINITE_TORQUE_REQUEST')
@@ -655,6 +662,8 @@ class FastFullBandAdmittanceController:
                 n.core.gamma*n.parameters.input_sign*n.last['residual'] for n in self.hf_nodes])
             row['qdd_star'] = np.asarray([e['qdd_star'] for e in executions])
             row['a_eef_self'] = np.asarray([e['a_eef_self'] for e in executions])
+        if feedback is not None:
+            row.update(p0, internal_JTF_torque=p0['p0_torque'])
         measurement_qpos, measurement_qvel = data.qpos.copy(), data.qvel.copy()
         measurement_time = float(data.time)
         mujoco.mj_step(model, data)

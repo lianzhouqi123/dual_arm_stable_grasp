@@ -1,1 +1,8 @@
+# 仿真输出和原始数据
 results/
+
+# 只保留各轮迭代目录下的 Markdown 报告和配套说明，忽略数据、脚本和归档。
+/codex_report/*
+!/codex_report/*/
+/codex_report/*/*
+!/codex_report/*/*.md

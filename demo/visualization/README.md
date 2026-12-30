@@ -1,8 +1,10 @@
 # B0 / G2-G5 Primary+A4：完整运行与阶段恢复
 
-入口：`demo/demo_local_fullband_admittance_full_demo.py`，Python 环境 `mujoco_warp_rl`。
+入口：`demo/demo_local_fullband_admittance_full_demo.py`，Python 环境 `mujoco_warp_rl_v2611`。
 
-主控制方法即 B0：G2-G5 Primary + 线性功率对偶本地导纳 + 本地 EEF P/D。gF=1，Secondary 无 REF1/Relative/Common 投影；Primary 保留 100 Hz 协调，本地 A4 以 1 kHz 执行。每 tick 的运动学来自当前状态 scratch，正式 Observer 保留上一物理步测量。
+完整 25 s 主 demo 已默认使用 P0。启动与参数见[项目说明](../../README.md)。下述 B0 流程可用 `--controller B0` 选择，旧 36 s 及阶段恢复继续使用 B0。
+
+B0 控制方法为 G2-G5 Primary + 线性功率对偶本地导纳 + 本地 EEF P/D。gF=1，Secondary 无 REF1/Relative/Common 投影；Primary 保留 100 Hz 协调，本地 A4 以 1 kHz 执行。每 tick 的运动学来自当前状态 scratch，正式 Observer 保留上一物理步测量。
 
 在文件前部设置 `START_MODE`：
 

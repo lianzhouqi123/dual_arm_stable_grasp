@@ -217,6 +217,8 @@ def configure_runtime(run, configuration):
     base, legacy = run.base, run.legacy
     from demo._shared.experiment_scenarios import LEGACY, plan_from_config, noisy_circle_schedule
     run.TASK_PLAN=plan_from_config(configuration)
+    # The shared demo defaults to 25 s. Explicit legacy runs still need all 36 s.
+    base.SIM_DURATION_S = run.TASK_PLAN['duration_s']
     if run.TASK_PLAN['scenario']!=LEGACY:
         base._build_schedule=lambda anchor: noisy_circle_schedule(base,anchor,configuration)
         legacy.VALID_PHASES=('circle',)

@@ -894,6 +894,7 @@ class _StandalonePregraspEnv:
 def _run_precontroller_from_zero(
     xml: Path, *, enable_viewer: bool, mismatch: Mapping[str, Any] | None = None,
     measurement_adapter_type: type | None = None,
+    grasp_targets=None, task_anchor=None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, Any], _StandalonePregraspEnv]:
     """Simulate the frozen hold/align/close pregrasp protocol with a real controller."""
     env = _StandalonePregraspEnv(xml, enable_viewer=enable_viewer, mismatch=mismatch)
@@ -948,7 +949,8 @@ def _run_precontroller_from_zero(
         for _ in range(hold_steps):
             step_and_record(hold_action)
 
-        align_target = np.vstack([env.site_pose(name) for name in GRASP_SITE_NAMES])
+        align_target = (np.vstack([env.site_pose(name) for name in GRASP_SITE_NAMES])
+                        if grasp_targets is None else np.asarray(grasp_targets).copy())
         align_action = env.compute_eef_pose_action(align_target)
         align_joint_target = np.vstack((align_action[3:9], align_action[13:19]))
         align_joint_start = np.vstack((
@@ -1000,7 +1002,7 @@ def _run_precontroller_from_zero(
             "qacc_warmstart": np.asarray(env.data.qacc_warmstart).copy(),
             "eq_active": np.asarray(env.data.eq_active).copy(),
             "previous_tau": precontroller["tau"][-1].copy(),
-            "anchor_pose": object_pose(),
+            "anchor_pose": object_pose() if task_anchor is None else np.asarray(task_anchor).copy(),
             "source": "runtime_from_zero",
         }
         audit = {

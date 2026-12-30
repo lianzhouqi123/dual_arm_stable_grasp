@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""B0 / G2-G5 Primary + A4 linear power-dual local EEF P/D control.
+"""CoMLA P0 / B0 / G2-G5 Primary + A4 linear power-dual local EEF P/D control.
 
 Primary communicates at 100 Hz; each arm runs A4 at 1 kHz. The default full
 run starts from zero. ``EXPERIMENT_SCENARIO`` selects the legacy 36 s task or
@@ -19,13 +19,22 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-import mujoco
-import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 for directory in (ROOT,):
     if str(directory) not in sys.path:
         sys.path.insert(0, str(directory))
+
+if __name__ == "__main__":
+    from demo._shared.comla_environment import activate
+    activate()
+
+import mujoco
+import numpy as np
+from developsuit.controllers.comla_p0 import P0Feedback, BASE_STD, ORIGINAL_STD, ALPHA, GAIN, POLE, BETA
+from developsuit.utils.comla_wrenches import weld_measurement
+from developsuit.runtime import comla_pregrasp
+from developsuit.runtime.comla_observer import CausalAdapter, LocalObserver
 
 # ============================================================
 # B0 / G2-G5冻结参数；六维轴序 [x, y, z, Rx, Ry, Rz]
@@ -430,7 +439,7 @@ def _configure(scenario=None):
     return _hf_parameters(), calibration, rbf, well
 
 
-def _build_schedule(anchor_pose, scenario=LEGACY_SCENARIO):
+def _build_schedule(anchor_pose, scenario=LEGACY_SCENARIO, *, noise_seed=None, scale=None):
     """由本次anchor生成所选任务；默认旧场景以兼容历史调用方。"""
     scenario_config = _scenario_settings(scenario)
     _validate_disturbance(scenario)
@@ -449,9 +458,17 @@ def _build_schedule(anchor_pose, scenario=LEGACY_SCENARIO):
               (scenario_config["disturbance_start_s"], scenario_config["disturbance_end_s"]))
     details = {}
     if DISTURBANCE_MODE == "white_noise":
-        details = filtered_white_noise(seed=WHITE_NOISE_SEED, dt=CONTROL_DT, count=hi-lo,
-            std_m_rad=WHITE_NOISE_STD_M_RAD, cutoff_hz=WHITE_NOISE_CUTOFF_HZ,
+        details = filtered_white_noise(seed=WHITE_NOISE_SEED if noise_seed is None else noise_seed, dt=CONTROL_DT, count=hi-lo,
+            std_m_rad=WHITE_NOISE_STD_M_RAD if scale is None else ORIGINAL_STD, cutoff_hz=WHITE_NOISE_CUTOFF_HZ,
             ramp_s=WHITE_NOISE_RAMP_S, clip_sigma=WHITE_NOISE_CLIP_SIGMA)
+        if scale is not None:
+            # Preserve the validated filter, clip and envelope rounding order.
+            ratio = scale * BASE_STD / ORIGINAL_STD
+            for key in ("injected", "filtered", "raw_input", "stationary_target_std_m_rad",
+                        "applied_plateau_std_m_rad", "applied_peak_m_rad", "raw_input_std_m_rad",
+                        "initial_filter_state", "filtered_realized_std_m_rad"):
+                if key in details:
+                    details[key] = details[key] * ratio
         reference[lo:hi] = details["injected"]
     elif DISTURBANCE_MODE == "sine":
         elapsed = np.arange(hi-lo) * CONTROL_DT
@@ -603,7 +620,27 @@ def main():
                         help="覆盖顶部START_MODE：完整运行、单阶段或完整运行并记录初态")
     parser.add_argument("--state-dir", type=Path, default=STAGE_STATE_DIRECTORY, help="阶段初态集合的父目录")
     parser.add_argument("--state-set", default=STAGE_STATE_SET, help="latest或指定record运行名称")
+    parser.add_argument("--controller", choices=("P0", "B3-C", "B0"),
+                        help="25秒完整任务默认P0，旧任务及阶段回放默认B0")
+    parser.add_argument("--disturbance-scale", type=float, default=None, help="P0/B3-C六维扰动倍率，默认1")
+    parser.add_argument("--noise-seed", type=int, default=WHITE_NOISE_SEED)
     args = parser.parse_args()
+    supported = args.scenario == CIRCLE_WITH_NOISE_SCENARIO and args.start_mode == "full"
+    scheme = args.controller or ("P0" if supported else "B0")
+    causal = scheme != "B0"
+    scale = 1.0 if args.disturbance_scale is None else args.disturbance_scale
+    if causal and not supported:
+        parser.error("P0/B3-C 使用完整 circle_with_noise 任务，旧检查点缺少数字历史")
+    if not causal and args.disturbance_scale is not None:
+        parser.error("--disturbance-scale 用于 P0/B3-C")
+    if not np.isfinite(scale) or scale < 0 or args.noise_seed < 0:
+        parser.error("扰动倍率和种子必须为非负有限值")
+    if causal and mujoco.__version__ != "3.11.0":
+        parser.error("因果观测器需要 MuJoCo 3.11.0，见 README")
+    if causal and DISTURBANCE_MODE != "white_noise":
+        parser.error("P0/B3-C 使用六维白噪声，零扰动指定 --disturbance-scale 0")
+    noise_std = BASE_STD * scale if causal else WHITE_NOISE_STD_M_RAD
+    seed = 20261027 if causal else RANDOM_SEED
     scenario = args.scenario
     scenario_config = _scenario_settings(scenario)
     if args.start_mode not in ("full", "circle", "disturbance", "record"):
@@ -642,7 +679,13 @@ def main():
     params, calibration, rbf, well = _configure(scenario)
     run_parameters = {key: value for key, value in globals().copy().items()
         if key.isupper() and key != "FAST_MODE" and isinstance(value, (str, int, float, bool, tuple, Path))}
-    run_parameters.update(EXPERIMENT_SCENARIO=scenario, SIM_DURATION_S=scenario_config["duration_s"],
+    if causal:
+        run_parameters.update(CONTROL_VARIANT=scheme, WHITE_NOISE_TRANSLATION_STD_MM=(noise_std[:3]*1000).tolist())
+    if scheme == "P0":
+        run_parameters.update(P0_ALPHA=ALPHA, P0_GAIN=GAIN, P0_POLE=POLE, P0_BETA=BETA)
+    run_parameters.update(CONTROLLER=scheme, RANDOM_SEED=seed, WHITE_NOISE_SEED=args.noise_seed,
+                          WHITE_NOISE_STD_M_RAD=noise_std, DISTURBANCE_SCALE=scale if causal else None,
+                          EXPERIMENT_SCENARIO=scenario, SIM_DURATION_S=scenario_config["duration_s"],
                           TASK_DURATION_S=scenario_config["duration_s"], TASK_STOP_TICK=scenario_config["stop_tick"],
                           DISTURBANCE_START_S=scenario_config["disturbance_start_s"],
                           DISTURBANCE_END_S=scenario_config["disturbance_end_s"],
@@ -682,6 +725,10 @@ def main():
                     ROOT / "developsuit/controllers/rbf_v3.py",
                     ROOT / "developsuit/utils/eef_contact_wrench_observer.py",
                     ROOT / "developsuit/p4_s3b/observer.py"]
+    if causal:
+        source_paths.extend(ROOT / "developsuit" / name for name in (
+            "controllers/comla_p0.py", "runtime/comla_observer.py", "runtime/comla_pregrasp.py",
+            "runtime/local_observer_kinematics.py", "utils/comla_wrenches.py"))
     sources = {str(path.relative_to(ROOT)): _sha(path) for path in source_paths}
     _write_json(output / "source_hashes.json", sources)
     postprocess = lambda z: finish_plot_variables(z, well)
@@ -735,7 +782,7 @@ def main():
         row = dict(time=float(env.data.time), global_index=index,
                    qpos=env.data.qpos.copy(), qvel_full=env.data.qvel.copy(),
                    object_pose=env.data.qpos[address:address + 7].copy())
-        original_pre_step(env, target)
+        (comla_pregrasp.step if causal else original_pre_step)(env, target)
         row["tau_applied"] = env.data.ctrl[np.concatenate(env.arm_actuator_ids)].copy()
         pre_rows.append(row)
         if index % 1000 == 999:
@@ -743,8 +790,8 @@ def main():
 
     try:
         with _live_only_guard(output):
-            np.random.seed(RANDOM_SEED)
-            random.seed(RANDOM_SEED)
+            np.random.seed(seed)
+            random.seed(seed)
             frozen._StandalonePregraspEnv.__init__ = initialize
             frozen._StandalonePregraspEnv.step = record_pre_step
             mujoco.mj_step = advance
@@ -758,13 +805,16 @@ def main():
                 _, initial, pre_audit, env = frozen._run_precontroller_from_zero(
                     XML_PATH, enable_viewer=viewer, mismatch=frozen.plant_mismatch_spec(
                         enabled=False, branch="R3", seed=frozen.PLANT_MISMATCH_SEED),
-                    measurement_adapter_type=GraspRotationMeasurementAdapter)
+                    measurement_adapter_type=CausalAdapter if causal else GraspRotationMeasurementAdapter,
+                    grasp_targets=comla_pregrasp.targets() if causal else None,
+                    task_anchor=comla_pregrasp.TASK_ANCHOR if causal else None)
                 _write_json(output / "pregrasp_audit.json", pre_audit)
                 pre_wall_s = time.perf_counter() - started
                 if environment["steps"] != ACTIVE_START_TICK:
                     raise RuntimeError("预抓取不是从零实际积分8500步")
                 anchor_pose, previous_tau = initial["anchor_pose"], initial["previous_tau"]
-            schedule, disturbance = _build_schedule(anchor_pose, scenario=scenario)
+            schedule, disturbance = _build_schedule(anchor_pose, scenario=scenario, noise_seed=args.noise_seed,
+                                                    scale=scale if causal else None)
             np.savez_compressed(output / "generated_task_schedule.npz", **schedule)
             np.savez_compressed(output / "generated_base_disturbance.npz", **{
                 key: value for key, value in disturbance.items() if not isinstance(value, dict)})
@@ -775,9 +825,13 @@ def main():
                     key: value for key, value in disturbance["burst_record"].items() if not isinstance(value, dict)})
             runtime = ExperimentRuntime(frozen._setup(XML_PATH, existing_env=env), schedule,
                 calibration, rbf, previous_tau)
-            _attach_fullband(runtime, params, well, fast_mode=args.fast_mode,
-                relative_reference_settings=_ref1_settings() if REF1_ENABLED else None,
-                force_feedback_gain_multiplier=ADMITTANCE_FORCE_FEEDBACK_GAIN_MULTIPLIER)
+            if causal:
+                FastFullBandAdmittanceController.attach_a4(runtime, params, group="B3")
+                runtime.causal_observer = LocalObserver(runtime)
+                if scheme == "P0":
+                    runtime.p0_feedback = P0Feedback(calibration["grasps"])
+            else:
+                _attach_fullband(runtime, params, well, fast_mode=args.fast_mode)
             if stage_only:
                 stage_checkpoint.restore(runtime, loaded_state, smoothing_ticks=COMM_SMOOTH_TICKS)
                 if viewer:
@@ -785,9 +839,9 @@ def main():
             print(f"启动模式：{args.start_mode}；本次执行{description}", flush=True)
             print(f"disturbance扰动模式：{DISTURBANCE_MODE}（仅一种模式）", flush=True)
             if DISTURBANCE_MODE == "white_noise":
-                print(f"六维低通白噪声：σ={WHITE_NOISE_STD_M_RAD} m/rad，截止{WHITE_NOISE_CUTOFF_HZ:g}Hz；两底座独立采样", flush=True)
+                print(f"六维低通白噪声：σ={noise_std} m/rad，截止{WHITE_NOISE_CUTOFF_HZ:g}Hz；两底座独立采样", flush=True)
             print(f"控制执行模式：{'快速模式' if args.fast_mode else '本地审计模式'}", flush=True)
-            print(f"B0/G2-G5：Primary {COMM_RATE_HZ:g}Hz协调 + 每臂A4 {LOCAL_CONTROL_RATE_HZ:g}Hz；"
+            print(f"{scheme}/G2-G5：Primary {COMM_RATE_HZ:g}Hz协调 + 每臂A4 {LOCAL_CONTROL_RATE_HZ:g}Hz；"
                   f"g_F=1，K_P={LOCAL_EEF_KP[0]:.7g}，K_D={LOCAL_EEF_KD[0]:.7g}", flush=True)
             print(f"线性功率对偶导纳；虚拟参考界={REFERENCE_CONSTRAINT_POLICY}；当前状态运动学快照", flush=True)
             closed_start = time.perf_counter()
@@ -807,9 +861,9 @@ def main():
                     _write_json(record_directory / "manifest.json", record_manifest)
                     print(f"已记录{phase}阶段开始状态：{path}", flush=True)
                 tick_start = time.perf_counter()
-                if index == 9500:
-                    aaa = 1
                 row = _sample(runtime, well)
+                if causal:
+                    row.update(weld_measurement(runtime.model, runtime.data, runtime.setup["equality_ids"]))
                 control_ms.append(1000 * (time.perf_counter() - tick_start))
                 writer.append(row)
                 if runtime.offset + ACTIVE_START_TICK != environment["global_index"]:
@@ -872,7 +926,7 @@ def main():
             evaluation_error = repr(exc)
             _write_json(output / "phase_metrics_failure.json", dict(error=evaluation_error, traceback=traceback.format_exc()))
         unchanged = all(_sha(ROOT / path) == digest for path, digest in sources.items())
-        audit = dict(demo=CONTROL_VARIANT, run_name=run_name, scenario=scenario,
+        audit = dict(demo=scheme if causal else CONTROL_VARIANT, run_name=run_name, scenario=scenario,
             scenario_duration_s=scenario_config["duration_s"],
             execution_mode="FAST" if args.fast_mode else "AUDIT",
             start_mode=args.start_mode, run_description=description,
@@ -887,8 +941,8 @@ def main():
             checkpoint_source=checkpoint_source, recorded_state_directory=record_directory,
             base_disturbance=disturbance_summary,
             physical_steps_include_history=False, global_end_index=environment["global_index"],
-            controller=dict(variant=CONTROL_VARIANT, ablation="B0", LF=False,
-                input="-J_xi.T @ own full6D Physical Contact Residual", input_sign=HF_INPUT_SIGN,
+            controller=dict(variant=scheme if causal else CONTROL_VARIANT, ablation=scheme, LF=False,
+                input=("T @ own causal wrench residual" if causal else "-J_xi.T @ own full6D Physical Contact Residual"), input_sign=HF_INPUT_SIGN,
                 local_KP=LOCAL_EEF_KP, local_KD=LOCAL_EEF_KD,
                 reference_constraint_policy=REFERENCE_CONSTRAINT_POLICY,
                 state_clipping=False, secondary_relative=False, common_projection=False,

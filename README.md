@@ -1,18 +1,19 @@
 # 双臂协作搬运：演示、25 s 实验与论文绘图
 
-使用 Python 环境 `mujoco_warp_rl`，以下命令均在仓库根目录执行：
+使用 Python 环境 `mujoco_warp_rl_v2611`，以下命令均在仓库根目录执行：
 
 ```bash
-conda activate mujoco_warp_rl
+conda activate mujoco_warp_rl_v2611
 ```
 
 ## 目录与入口
 
-`demo/` 根层只保留四个运行入口：一个主可视化 demo，以及消融、对比、泛化三个实验 demo。各实验的绘图、report 和详细说明放在对应子目录。
+`demo/` 包含双臂主 demo、四臂 G4 demo，以及消融、对比、泛化三个实验 demo。各实验的绘图、report 和详细说明放在对应子目录。
 
 ```text
 demo/
 ├── demo_local_fullband_admittance_full_demo.py  # 主可视化演示
+├── demo_comla_g4.py                            # G4 四臂 P0 / B3-C
 ├── run_ablation_b0_b3_paper_v3.py               # 25 s 消融实验
 ├── demo_ch5_3_comparative_studies.py            # 25 s 三方法对比
 ├── demo_ch5_4_generalization.py                # 25 s 泛化实验
@@ -28,7 +29,16 @@ demo/
 
 ## 主可视化 demo
 
-入口：[demo/demo_local_fullband_admittance_full_demo.py](demo/demo_local_fullband_admittance_full_demo.py)。运行当前 CoMLA：Primary、线性六维本地导纳、本地 EEF P/D 和逐臂 RBF；MuJoCo 物理步长及本地控制周期均为 1 ms。
+入口：[demo/demo_local_fullband_admittance_full_demo.py](demo/demo_local_fullband_admittance_full_demo.py)。完整 25 s 任务默认运行固定 P0。Primary 以 100 Hz 通信，各臂按 1 ms 周期使用本地测量、因果 Observer、末端 P/D 和 RBF。B3-C 关闭导纳参考的执行，P0 在此基础上增加六轴虚拟速度反馈及线力通道的上一拍请求修正。附加力矩只在执行保护前加入一次。
+
+双臂和 G4 使用 Python 3.11、MuJoCo 3.11.0、Pinocchio 4.1.0。本机已在 `~/.local/share/comla/py311` 配好独立依赖，这两个脚本直接运行时优先加载。换机时可在已有环境中安装这些版本，也可在项目根目录执行以下命令单独安装。自定义路径用 `COMLA_PACKAGES` 指定。测试或导入模块时需先在进程中加载相同版本。
+
+```bash
+python -m pip install --target "$HOME/.local/share/comla/py311" --no-deps mujoco==3.11.0
+python -m pip install --target "$HOME/.local/share/comla/py311" pin==4.1.0 numpy==2.4.6
+```
+
+使用现有环境提供的其余依赖。控制器见 [comla_p0.py](developsuit/controllers/comla_p0.py)，本地测量重建见 [comla_observer.py](developsuit/runtime/comla_observer.py)。两种任务均可仅用 `demo/`、`developsuit/` 和 `configs/` 生成场景并运行，不需要历史仿真数据。
 
 ```bash
 # 打开 MuJoCo 窗口，从零运行完整 25 s 任务
@@ -36,6 +46,14 @@ python -B demo/demo_local_fullband_admittance_full_demo.py --viewer
 
 # 无窗口运行相同任务
 python -B demo/demo_local_fullband_admittance_full_demo.py --headless
+
+# 相同扰动的 B3-C 对照、P0 无扰基线和旧 B0 演示
+python -B demo/demo_local_fullband_admittance_full_demo.py --headless --controller B3-C
+python -B demo/demo_local_fullband_admittance_full_demo.py --headless --disturbance-scale 0
+python -B demo/demo_local_fullband_admittance_full_demo.py --headless --controller B0
+
+# 四臂，按原 G4 流程从 8.5 s 抓持状态启动。去掉 --viewer 可无窗口运行
+python -B demo/demo_comla_g4.py --viewer --controller P0 --disturbance-scale 1
 
 # 显式指定场景、运行名称和输出父目录
 python -B demo/demo_local_fullband_admittance_full_demo.py \
@@ -46,6 +64,10 @@ python -B demo/demo_local_fullband_admittance_full_demo.py \
 ```
 
 默认场景为 `circle_with_noise`：0–8.5 s 预抓取，之后闭环接管、抬升和稳定，17–25 s 同时执行 YZ 平面圆轨迹与六轴低通随机基座参考扰动，25 s 结束。圆轨迹半径 25 mm、周期 2 s。直接运行文件默认显示窗口；服务器使用 `--headless`。
+
+P0 和 B3-C 的 `--disturbance-scale` 默认 1，可选 0、0.625、1、1.3 等。六维弹簧平衡点扰动设计尺度为 (0.48, 0.48, 0.518) mm 和 (0.20, 0.21, 0.23) mrad。双臂可通过 `--noise-seed` 更换扰动种子，默认 20261025。G4 固定主种子及原平移样本校准流程。旧 B0 保留原 10 mm 设置，旧 36 s、阶段记录和回放仍使用 B0，旧检查点缺少 P0 数字状态。
+
+P0 的闭环记录新增 `p0_mu`、`p0_request`、`p0_torque` 和虚拟状态等字段。P0/B3-C 的 `weld_contact_world` 和 `weld_internal_world` 为物理步后读取的抓点世界系旋量及其内部投影，仅供评价。对每个控制器分别运行同配置的倍率 0 基线，两条记录的 `weld_internal_world[-8000:, :, :3]` 相减，对 XYZ 范数平方按时间和机械臂取平均再开根号，即附加内力 RMS。原有双臂绘图字段沿用原口径。G4 输出到 `results/comla_g4/`，可通过 `--out` 指定独立的新目录。
 
 脚本顶部集中提供运行参数：
 
@@ -63,7 +85,7 @@ python -B demo/demo_local_fullband_admittance_full_demo.py \
 
 默认使用 `--fast-mode`；`--audit-mode` 切换记录方式，控制律相同。旧 36 s 场景、阶段初态记录与恢复的完整用法见 [主 demo 详细说明](demo/visualization/README.md)，控制模块与静态资源见 [依赖说明](demo/visualization/DEPENDENCIES.md)。
 
-## 当前三组 25 s 实验
+## 原有三组 25 s 论文实验（独立入口，保留原算法）
 
 三个实验 demo 顶部默认 `EXPERIMENT_SCENARIO="circle_with_noise"`。正式评价窗口统一为任务 `[17,25)` s，共 8,000 个 1 ms 样本。下面使用新的输出目录；这些运行入口保存 RAW、配置和运行状态，绘图与报告由独立入口完成。
 

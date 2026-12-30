@@ -38,7 +38,12 @@ class Runtime(OriginalRuntime):
   if not (np.all(abs(ages-DT)<=1e-9) or (tick==0 and np.all(abs(ages)<=1e-9))):raise RuntimeError('STALE_MEASUREMENT_PHASE')
   if any(p.sample_available_time>float(d.time)+1e-9 for p in packets):raise RuntimeError('FUTURE_MEASUREMENT')
   kinematic_data=self.kinematic_snapshot()
-  poses,twists,jac,evals=self.local_kinematics(kinematic_data);nominal_bias=self.bias.evaluate(kinematic_data)
+  causal = getattr(self, 'comla_causal', False)
+  if causal:
+   poses,twists,jac,evals=self.observer.sense(self,kinematic_data)
+  else:
+   poses,twists,jac,evals=self.local_kinematics(kinematic_data)
+  nominal_bias=self.bias.evaluate(kinematic_data)
   evals=[]
   for b,r in zip(self.bias.arms,self.entries):
    evals.append(b.evaluate(np.r_[kinematic_data.xpos[r['root']],kinematic_data.xquat[r['root']]],
@@ -69,7 +74,12 @@ class Runtime(OriginalRuntime):
    outputs.append(out);node=self.hf_nodes[i];previous_jets.append(np.array([node.x.copy(),node.v.copy(),node.acceleration.copy()]))
    node.observe(tick,contacts[i]-out['desired_contact']);self.read_counts[i]+=1
   np_,nv,na=nominal_references(np.asarray(desired_pose),np.asarray(desired_twist),np.asarray(desired_acc),np.asarray(self.calibration['grasps']))
-  local=[execute_local(node,np_[i],nv[i],na[i],poses[i],twists[i],self.KP,self.KD) for i,node in enumerate(self.hf_nodes)]
+  if causal:
+   from developsuit.controllers.a4_local_admittance import execute_local as execute_causal
+   local=[execute_causal(node,np_[i],nv[i],na[i],poses[i],twists[i],force_reference=False,feedback=True)
+          for i,node in enumerate(self.hf_nodes)]
+  else:
+   local=[execute_local(node,np_[i],nv[i],na[i],poses[i],twists[i],self.KP,self.KD) for i,node in enumerate(self.hf_nodes)]
   corrections=np.array([r['correction'] for r in local]);primary=np.array([o['v3_probe']['a_eef_self'] for o in outputs]);Aexec=primary+corrections
   executions=[];proposals=[]
   for i,r in enumerate(self.entries):
@@ -80,6 +90,10 @@ class Runtime(OriginalRuntime):
   tauP=np.concatenate([jac[i].T@(outputs[i]['u_P']/np.sqrt(n)) for i in range(n)])
   tauD=np.concatenate([jac[i].T@(outputs[i]['u_D']/np.sqrt(n)) for i in range(n)])
   RBF=np.concatenate([p['tau_E'] for p in proposals]);torque=nominal_bias+static+tauP+tauD+np.zeros(6*n)+RBF
+  feedback = getattr(self, 'p0_feedback', None)
+  if feedback is not None:
+   p0=feedback.tick(np.array([node.last['residual'] for node in self.hf_nodes]),poses,jac)
+   torque=torque+p0['p0_torque']
   root_pose=np.array([np.r_[kinematic_data.xpos[r['root']],kinematic_data.xquat[r['root']]] for r in self.entries])
   root_twist=np.array([f._body_twist_world(m,kinematic_data,r['root']) for r in self.entries])
   joint_q=np.array([kinematic_data.qpos[r['joint_qpos']] for r in self.entries])
@@ -113,6 +127,8 @@ class Runtime(OriginalRuntime):
    old_REF1_delta=np.zeros((n,6)),old_Common_projection_delta=np.zeros((n,6)),internal_JTF_torque=np.zeros(6*n),LF_torque=np.zeros(6*n),
    command_reconstruction_error=Aexec-primary-corrections,local_RBF_update_counts=np.array([a.update_count+1 for a in self.locals]),
    RBF_weight_norm=np.array([[np.linalg.norm(a.weights[k]) for k in ('M','C','B','G')] for a in self.locals]))
+  if feedback is not None:
+   row.update(p0,internal_JTF_torque=p0['p0_torque'])
   for key in local[0]:row['A4_'+key]=np.array([v[key] for v in local])
   jets=np.array([[v.x,v.v,v.acceleration] for v in self.hf_nodes]);limits=self.cfg['monitor_limits'];pmax=[];vmax=[];amax=[];jmax=[]
   for before,after in zip(previous_jets,jets):
